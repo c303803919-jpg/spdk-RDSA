@@ -2035,7 +2035,7 @@ rdma_iosplit_get_chunk_buffer(void *cookie, uint32_t length, struct iovec *iov, 
 		return -EINVAL;
 	}
 
-	if (spdk_mempool_get_bulk(rtransport->data_buf_pool, buffers, num_buffers)) {
+	if (spdk_mempool_get_bulk(rtransport->transport.data_buf_pool, buffers, num_buffers)) {
 		return -ENOMEM;
 	}
 
@@ -2064,7 +2064,7 @@ rdma_iosplit_put_chunk_buffer(void *cookie, struct iovec *iov, int iovcnt, void 
 	int i;
 
 	for (i = 0; i < iovcnt; i++) {
-		spdk_mempool_put(rtransport->data_buf_pool, buffers[i]);
+		spdk_mempool_put(rtransport->transport.data_buf_pool, buffers[i]);
 		buffers[i] = NULL;
 		iov[i].iov_base = NULL;
 		iov[i].iov_len = 0;
