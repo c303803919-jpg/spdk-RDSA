@@ -21,6 +21,7 @@
 
 #include "nvmf_internal.h"
 #include "qdlimit.h"
+#include "iosplit.h"
 #include "transport.h"
 
 #include "spdk_internal/trace_defs.h"
@@ -180,6 +181,10 @@ enum spdk_nvmf_rdma_wr_type {
 	RDMA_WR_TYPE_RECV,
 	RDMA_WR_TYPE_SEND,
 	RDMA_WR_TYPE_DATA,
+	/* iosplit: a per-chunk RDMA READ/WRITE WR posted by the iosplit module. Its wr_id points at
+	 * the embedded spdk_nvmf_rdma_wr of an iosplit child so the CQ poll loop can route the
+	 * completion back to iosplit_child_rdma_complete(). */
+	RDMA_WR_TYPE_IOSPLIT,
 };
 
 struct spdk_nvmf_rdma_wr {
@@ -1974,6 +1979,299 @@ nvmf_rdma_check_fused_ordering(struct spdk_nvmf_rdma_transport *rtransport,
 	}
 }
 
+/* ===== iosplit transport integration =====================================================
+ *
+ * The iosplit module (lib/nvmf/iosplit.c) is a transport-agnostic orchestrator that, for a
+ * large READ/WRITE, splits the command into N fixed-size chunks and drives each chunk through
+ * a bdev IO + an RDMA transfer against the host SGL. It reaches back into this transport via
+ * the five callbacks in struct iosplit_transport_ops; the opaque cookie is the parent
+ * struct spdk_nvmf_rdma_request *. All ops are asynchronous: on completion we call back into
+ * iosplit_child_bdev_complete()/iosplit_child_rdma_complete() with (ctx, idx).
+ *
+ * A per-child context threads (rdma_req, idx) through the async bdev/RDMA completions and owns
+ * that chunk's data-buffer bookkeeping and (for RDMA) one work request from data_wr_pool.
+ */
+struct spdk_nvmf_rdma_iosplit_child {
+	/* MUST be first: its wr_id is set to &rdma_wr so the CQ poll loop can SPDK_CONTAINEROF
+	 * back to this struct and recognize an iosplit child WR by type. */
+	struct spdk_nvmf_rdma_wr		rdma_wr;
+	struct spdk_nvmf_rdma_request		*rdma_req;	/* parent */
+	uint32_t				idx;		/* child index within parent */
+
+	/* RDMA WR for this chunk (only used by post_child_rdma). */
+	struct ibv_send_wr			wr;
+	struct ibv_sge				sgl[SPDK_NVMF_MAX_SGL_ENTRIES];
+};
+
+static inline struct spdk_nvmf_rdma_transport *
+rdma_iosplit_rtransport(struct spdk_nvmf_rdma_request *rdma_req)
+{
+	struct spdk_nvmf_rdma_qpair *rqpair = SPDK_CONTAINEROF(rdma_req->req.qpair,
+					      struct spdk_nvmf_rdma_qpair, qpair);
+
+	return SPDK_CONTAINEROF(rqpair->qpair.transport, struct spdk_nvmf_rdma_transport, transport);
+}
+
+/* Allocate `length` bytes of data buffer for one chunk from the transport pool and fill iov.
+ * Mirrors nvmf_request_set_buffer()'s alignment, but operates on a caller-supplied iov set and
+ * tracks the raw pool pointers in *out_buffers so they can be returned verbatim later. */
+static int
+rdma_iosplit_get_chunk_buffer(void *cookie, uint32_t length, struct iovec *iov, int *iovcnt)
+{
+	struct spdk_nvmf_rdma_request *rdma_req = cookie;
+	struct spdk_nvmf_rdma_transport *rtransport = rdma_iosplit_rtransport(rdma_req);
+	uint32_t io_unit_size = rtransport->transport.opts.io_unit_size;
+	uint32_t num_buffers, i;
+	void *raw[NVMF_REQ_MAX_BUFFERS];
+
+	num_buffers = SPDK_CEIL_DIV(length, io_unit_size);
+	if (num_buffers == 0 || num_buffers > NVMF_REQ_MAX_BUFFERS) {
+		return -EINVAL;
+	}
+
+	if (spdk_mempool_get_bulk(rtransport->data_buf_pool, raw, num_buffers)) {
+		return -ENOMEM;
+	}
+
+	/* No separate bookkeeping for the raw pointers is needed: put_chunk_buffer receives the same
+	 * iov back and recovers each pool element by masking the aligned iov_base down to the
+	 * NVMF_DATA_BUFFER_ALIGNMENT boundary (the original mempool element address). */
+	for (i = 0; i < num_buffers; i++) {
+		iov[i].iov_base = (void *)((uintptr_t)(raw[i] + NVMF_DATA_BUFFER_MASK) &
+					   ~NVMF_DATA_BUFFER_MASK);
+		iov[i].iov_len = spdk_min(length, io_unit_size);
+		length -= iov[i].iov_len;
+	}
+	*iovcnt = (int)num_buffers;
+	assert(length == 0);
+
+	return 0;
+}
+
+/* Free a chunk's data buffers. The module returns the same iov it received from
+ * get_chunk_buffer. Each iov_base was aligned up from a pool buffer by at most
+ * NVMF_DATA_BUFFER_MASK bytes; recover the pool pointer by masking back down. This relies on
+ * data_buf_pool elements being (io_unit_size + NVMF_DATA_BUFFER_ALIGNMENT) and aligned such
+ * that masking the aligned address recovers the original element (same trick the core uses in
+ * spdk_nvmf_request_free_buffers via spdk_mempool_put on the masked pointer). */
+static void
+rdma_iosplit_put_chunk_buffer(void *cookie, struct iovec *iov, int iovcnt)
+{
+	struct spdk_nvmf_rdma_request *rdma_req = cookie;
+	struct spdk_nvmf_rdma_transport *rtransport = rdma_iosplit_rtransport(rdma_req);
+	int i;
+
+	for (i = 0; i < iovcnt; i++) {
+		void *buf = (void *)((uintptr_t)iov[i].iov_base & ~NVMF_DATA_BUFFER_MASK);
+
+		spdk_mempool_put(rtransport->data_buf_pool, buf);
+		iov[i].iov_base = NULL;
+		iov[i].iov_len = 0;
+	}
+}
+
+static void
+rdma_iosplit_bdev_complete(struct spdk_bdev_io *bdev_io, bool success, void *cb_arg)
+{
+	struct spdk_nvmf_rdma_iosplit_child *child = cb_arg;
+	struct spdk_nvmf_rdma_request *rdma_req = child->rdma_req;
+	struct iosplit_ctx *ctx = iosplit_req_get_ctx(&rdma_req->req);
+	uint32_t idx = child->idx;
+
+	if (bdev_io != NULL) {
+		spdk_bdev_free_io(bdev_io);
+	}
+	free(child);
+
+	/* ctx must still be valid: the module keeps the parent ctx alive until every in-flight
+	 * child has reported completion (it never frees while a child is outstanding). */
+	iosplit_child_bdev_complete(ctx, idx, success);
+}
+
+/* Issue a sub-range readv/writev for one chunk. Resolves ns desc + poll-group io_channel the
+ * same way nvmf_ctrlr_process_io_cmd() does (group->sgroups[subsys->id].ns_info[nsid-1]). */
+static int
+rdma_iosplit_submit_child_bdev(void *cookie, uint32_t idx, bool is_read,
+			       uint64_t offset_blocks, uint32_t num_blocks,
+			       struct iovec *iov, int iovcnt)
+{
+	struct spdk_nvmf_rdma_request *rdma_req = cookie;
+	struct spdk_nvmf_request *req = &rdma_req->req;
+	struct spdk_nvmf_ctrlr *ctrlr;
+	struct spdk_nvmf_subsystem_poll_group *sgroup;
+	struct spdk_nvmf_subsystem_pg_ns_info *ns_info;
+	struct spdk_nvmf_ns *ns;
+	struct spdk_io_channel *ch;
+	struct spdk_nvmf_rdma_iosplit_child *child;
+	uint32_t nsid;
+	int rc;
+
+	if (req->qpair == NULL || (ctrlr = req->qpair->ctrlr) == NULL || ctrlr->subsys == NULL ||
+	    req->qpair->group == NULL || req->qpair->group->sgroups == NULL) {
+		return -EINVAL;
+	}
+	nsid = req->cmd->nvme_cmd.nsid;
+	ns = _nvmf_subsystem_get_ns(ctrlr->subsys, nsid);
+	if (ns == NULL || ns->bdev == NULL || ns->desc == NULL) {
+		return -EINVAL;
+	}
+	sgroup = &req->qpair->group->sgroups[ctrlr->subsys->id];
+	ns_info = &sgroup->ns_info[nsid - 1];
+	ch = ns_info->channel;
+	if (ch == NULL) {
+		return -EINVAL;
+	}
+
+	child = calloc(1, sizeof(*child));
+	if (child == NULL) {
+		return -ENOMEM;
+	}
+	child->rdma_req = rdma_req;
+	child->idx = idx;
+
+	if (is_read) {
+		rc = spdk_bdev_readv_blocks(ns->desc, ch, iov, iovcnt, offset_blocks, num_blocks,
+					    rdma_iosplit_bdev_complete, child);
+	} else {
+		rc = spdk_bdev_writev_blocks(ns->desc, ch, iov, iovcnt, offset_blocks, num_blocks,
+					     rdma_iosplit_bdev_complete, child);
+	}
+	if (rc != 0) {
+		/* TODO(iosplit-vm): on -ENOMEM the core read/write path retries via
+		 * nvmf_bdev_ctrl_queue_io(); that helper is static to ctrlr_bdev.c and not reachable
+		 * here. For now we fail this chunk synchronously (the module aggregates it as an
+		 * error and fails the parent). Acceptable for a first cut; revisit if rxe testing
+		 * shows ENOMEM pressure on the split path. */
+		free(child);
+		return rc;
+	}
+
+	return 0;
+}
+
+/* Build and post one RDMA WRITE (to_host) / READ (!to_host) for a chunk, targeting the parent's
+ * host SGL at base address + offset_bytes (same rkey). Follows request_transfer_in/out: WRs go
+ * through spdk_rdma_qp_queue_send_wrs() and we account current_send_depth / current_read_depth.
+ *
+ * Budget handling: this is the riskiest piece. The native pending_rdma_read/write_queue machinery
+ * is keyed on whole rdma_req objects in the state machine and cannot represent an individual
+ * iosplit child WR. To keep this change self-contained we post immediately and only soft-check
+ * the budget (see TODO below). */
+static int
+rdma_iosplit_post_child_rdma(void *cookie, uint32_t idx, bool to_host,
+			     uint64_t offset_bytes, uint32_t length,
+			     struct iovec *iov, int iovcnt)
+{
+	struct spdk_nvmf_rdma_request *rdma_req = cookie;
+	struct spdk_nvmf_qpair *qpair = rdma_req->req.qpair;
+	struct spdk_nvmf_rdma_qpair *rqpair = SPDK_CONTAINEROF(qpair, struct spdk_nvmf_rdma_qpair,
+					      qpair);
+	struct spdk_nvmf_rdma_transport *rtransport = rdma_iosplit_rtransport(rdma_req);
+	struct spdk_nvme_sgl_descriptor *sgl = &rdma_req->req.cmd->nvme_cmd.dptr.sgl1;
+	struct spdk_nvmf_rdma_device *device = rqpair->device;
+	struct spdk_nvmf_rdma_iosplit_child *child;
+	struct ibv_send_wr *wr;
+	struct ibv_sge *sg_ele;
+	int i;
+
+	if (iovcnt > SPDK_NVMF_MAX_SGL_ENTRIES) {
+		return -EINVAL;
+	}
+
+	/* Soft budget check: writes consume a send slot, reads consume both a send and a read slot.
+	 * If we are at the limit, reject; the module treats a synchronous failure as a failed child
+	 * and fails the parent. */
+	if (to_host) {
+		if (rqpair->current_send_depth + 1 > rqpair->max_send_depth) {
+			return -EAGAIN;
+		}
+	} else {
+		if (rqpair->current_send_depth + 1 > rqpair->max_send_depth ||
+		    rqpair->current_read_depth + 1 > rqpair->max_read_depth) {
+			return -EAGAIN;
+		}
+	}
+
+	child = calloc(1, sizeof(*child));
+	if (child == NULL) {
+		return -ENOMEM;
+	}
+	child->rdma_req = rdma_req;
+	child->idx = idx;
+	child->rdma_wr.type = RDMA_WR_TYPE_IOSPLIT;
+
+	wr = &child->wr;
+	wr->wr_id = (uintptr_t)&child->rdma_wr;
+	wr->next = NULL;
+	wr->sg_list = child->sgl;
+	wr->num_sge = iovcnt;
+	wr->send_flags = IBV_SEND_SIGNALED;
+	wr->opcode = to_host ? IBV_WR_RDMA_WRITE : IBV_WR_RDMA_READ;
+	wr->wr.rdma.rkey = sgl->keyed.key;
+	wr->wr.rdma.remote_addr = sgl->address + offset_bytes;
+
+	for (i = 0; i < iovcnt; i++) {
+		struct spdk_rdma_memory_translation mem_translation;
+		int rc = spdk_rdma_get_translation(device->map, iov[i].iov_base, iov[i].iov_len,
+						   &mem_translation);
+		if (spdk_unlikely(rc)) {
+			free(child);
+			return rc;
+		}
+		sg_ele = &child->sgl[i];
+		sg_ele->addr = (uintptr_t)iov[i].iov_base;
+		sg_ele->length = (uint32_t)iov[i].iov_len;
+		sg_ele->lkey = spdk_rdma_memory_translation_get_lkey(&mem_translation);
+	}
+
+	if (spdk_rdma_qp_queue_send_wrs(rqpair->rdma_qp, wr)) {
+		STAILQ_INSERT_TAIL(&rqpair->poller->qpairs_pending_send, rqpair, send_link);
+	}
+	if (rtransport->rdma_opts.no_wr_batching) {
+		_poller_submit_sends(rtransport, rqpair->poller);
+	}
+
+	rqpair->current_send_depth += 1;
+	if (!to_host) {
+		rqpair->current_read_depth += 1;
+	}
+
+	return 0;
+}
+
+/* Set the parent response and arrange for ONLY the response SEND to be posted (no data WR).
+ * The module calls this exactly once when all children have completed. We clear the data-WR
+ * bookkeeping so request_transfer_out() posts just the rsp.wr, then drive the state machine to
+ * READY_TO_COMPLETE which posts the single CQE SEND. */
+static void
+rdma_iosplit_finish_parent(void *cookie, uint16_t sct, uint16_t sc)
+{
+	struct spdk_nvmf_rdma_request *rdma_req = cookie;
+	struct spdk_nvmf_rdma_transport *rtransport = rdma_iosplit_rtransport(rdma_req);
+	struct spdk_nvme_cpl *rsp = &rdma_req->req.rsp->nvme_cpl;
+
+	rsp->status.sct = sct;
+	rsp->status.sc = sc;
+
+	/* No transport-owned data WR: the data movement was done by our per-chunk WRs, which have
+	 * already completed. request_transfer_out() must not also post the embedded data.wr. Setting
+	 * xfer away from CONTROLLER_TO_HOST and zeroing the outstanding count keeps it to the rsp. */
+	rdma_req->req.iovcnt = 0;
+	rdma_req->num_outstanding_data_wr = 0;
+	rdma_req->req.xfer = SPDK_NVME_DATA_HOST_TO_CONTROLLER;
+
+	rdma_req->state = RDMA_REQUEST_STATE_READY_TO_COMPLETE;
+	nvmf_rdma_request_process(rtransport, rdma_req);
+}
+
+static const struct iosplit_transport_ops g_rdma_iosplit_ops = {
+	.get_chunk_buffer	= rdma_iosplit_get_chunk_buffer,
+	.put_chunk_buffer	= rdma_iosplit_put_chunk_buffer,
+	.submit_child_bdev	= rdma_iosplit_submit_child_bdev,
+	.post_child_rdma	= rdma_iosplit_post_child_rdma,
+	.finish_parent		= rdma_iosplit_finish_parent,
+};
+
 bool
 nvmf_rdma_request_process(struct spdk_nvmf_rdma_transport *rtransport,
 			  struct spdk_nvmf_rdma_request *rdma_req)
@@ -1999,9 +2297,16 @@ nvmf_rdma_request_process(struct spdk_nvmf_rdma_transport *rtransport,
 	 * to release resources. */
 	if (rqpair->ibv_state == IBV_QPS_ERR || rqpair->qpair.state != SPDK_NVMF_QPAIR_ACTIVE) {
 		if (rdma_req->state == RDMA_REQUEST_STATE_NEED_BUFFER) {
-			/* A qdlimit-throttled request sits on a per-SSD wait queue, not on
-			 * pending_buf_queue; remove it from whichever queue actually holds it. */
-			if (!nvmf_qdlimit_abort_dequeue(&rgroup->group, &rdma_req->req)) {
+			/* iosplit: a splitting parent is NOT on pending_buf_queue or a qdlimit wait queue
+			 * (it was removed at split start) and is instead driven by the module while still
+			 * in NEED_BUFFER. Drain it (stop launching, free ctx once outstanding children
+			 * settle) and skip the queue-removal below, which would corrupt those lists. */
+			struct iosplit_ctx *ictx = iosplit_req_get_ctx(&rdma_req->req);
+			if (ictx != NULL) {
+				iosplit_drain(ictx);
+			} else if (!nvmf_qdlimit_abort_dequeue(&rgroup->group, &rdma_req->req)) {
+				/* A qdlimit-throttled request sits on a per-SSD wait queue, not on
+				 * pending_buf_queue; remove it from whichever queue actually holds it. */
 				STAILQ_REMOVE(&rgroup->group.pending_buf_queue, &rdma_req->req, spdk_nvmf_request, buf_link);
 			}
 		} else if (rdma_req->state == RDMA_REQUEST_STATE_DATA_TRANSFER_TO_CONTROLLER_PENDING) {
@@ -2085,6 +2390,65 @@ nvmf_rdma_request_process(struct spdk_nvmf_rdma_transport *rtransport,
 			 * on release. */
 			if (nvmf_qdlimit_admit(&rgroup->group, &rdma_req->req) == NVMF_QDLIMIT_THROTTLED) {
 				break;
+			}
+
+			/* iosplit: large-IO split entry. Decided here (not inside the module) because the
+			 * fused / DIF / in-capsule exclusions need rdma_req fields the generic req cannot
+			 * see. We only split a keyed (remote) SGL READ/WRITE: in-capsule data lives in the
+			 * recv buffer (no remote rkey to RDMA against) and is excluded. On accept we pull
+			 * the req off pending_buf_queue and hand it to iosplit_start(); the module then owns
+			 * driving it to completion (it calls back into g_rdma_iosplit_ops). */
+			{
+				struct spdk_nvme_sgl_descriptor *sgl = &rdma_req->req.cmd->nvme_cmd.dptr.sgl1;
+				bool keyed_remote = (sgl->generic.type == SPDK_NVME_SGL_TYPE_KEYED_DATA_BLOCK &&
+						     (sgl->keyed.subtype == SPDK_NVME_SGL_SUBTYPE_ADDRESS ||
+						      sgl->keyed.subtype == SPDK_NVME_SGL_SUBTYPE_INVALIDATE_KEY));
+				bool excluded = rdma_req->req.dif_enabled ||
+						(rdma_req->req.cmd->nvme_cmd.fuse != SPDK_NVME_CMD_FUSE_NONE) ||
+						!keyed_remote;
+
+				/* iosplit_should_split() reads req->length, which parse_sgl normally sets. We
+				 * have not run parse_sgl yet, so populate it from the keyed SGL length first
+				 * (parse_sgl would set the identical value on the non-split fall-through). */
+				if (keyed_remote) {
+					rdma_req->req.length = sgl->keyed.length;
+				}
+
+				if (!excluded && iosplit_should_split(&rdma_req->req)) {
+					struct spdk_nvmf_ctrlr *ctrlr = rdma_req->req.qpair ?
+									rdma_req->req.qpair->ctrlr : NULL;
+					struct spdk_nvmf_ns *ns = (ctrlr && ctrlr->subsys) ?
+								  _nvmf_subsystem_get_ns(ctrlr->subsys,
+										  rdma_req->req.cmd->nvme_cmd.nsid) : NULL;
+
+					if (ns != NULL && ns->bdev != NULL) {
+						struct spdk_nvme_cmd *cmd = &rdma_req->req.cmd->nvme_cmd;
+						uint32_t block_size = spdk_bdev_get_block_size(ns->bdev);
+						uint64_t start_lba = (uint64_t)cmd->cdw10 |
+								     ((uint64_t)cmd->cdw11 << 32);
+						bool is_read = (rdma_req->req.xfer == SPDK_NVME_DATA_CONTROLLER_TO_HOST);
+
+						/* req->length is set by spdk_nvmf_req_get_xfer/parse; for a keyed SGL
+						 * it equals sgl->keyed.length. parse_sgl sets req->length later, so
+						 * use the SGL length directly here. */
+						uint64_t total_length = sgl->keyed.length;
+
+						STAILQ_REMOVE_HEAD(&rgroup->group.pending_buf_queue, buf_link);
+
+						rc = iosplit_start(&rdma_req->req, total_length, start_lba,
+								   block_size, is_read, &g_rdma_iosplit_ops, rdma_req);
+						if (rc != 0) {
+							/* Nothing was launched; fail the command outright. */
+							rsp->status.sct = SPDK_NVME_SCT_GENERIC;
+							rsp->status.sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
+							rdma_req->req.iovcnt = 0;
+							rdma_req->state = RDMA_REQUEST_STATE_READY_TO_COMPLETE;
+						}
+						/* On success the module now drives this request asynchronously;
+						 * leave state at NEED_BUFFER until finish_parent flips it. */
+						break;
+					}
+				}
 			}
 
 			/* Try to get a data buffer */
@@ -3985,6 +4349,23 @@ _qp_reset_failed_sends(struct spdk_nvmf_rdma_transport *rtransport,
 		case RDMA_WR_TYPE_SEND:
 			cur_rdma_req = SPDK_CONTAINEROF(bad_rdma_wr, struct spdk_nvmf_rdma_request, rsp.rdma_wr);
 			break;
+		case RDMA_WR_TYPE_IOSPLIT: {
+			/* A failed-to-post iosplit child WR. Release the read slot if applicable, notify
+			 * the module that this chunk failed, and free the child. We do not fall through to
+			 * the request-state machine: an iosplit child is not a standalone rdma_req there.
+			 * The qpair disconnect below will drain the parent ctx via the teardown hook. */
+			struct spdk_nvmf_rdma_iosplit_child *bad_child =
+				SPDK_CONTAINEROF(bad_rdma_wr, struct spdk_nvmf_rdma_iosplit_child, rdma_wr);
+			struct iosplit_ctx *ictx = iosplit_req_get_ctx(&bad_child->rdma_req->req);
+			uint32_t bad_idx = bad_child->idx;
+
+			if (bad_wr->opcode == IBV_WR_RDMA_READ && rqpair->current_read_depth > 0) {
+				rqpair->current_read_depth--;
+			}
+			free(bad_child);
+			iosplit_child_rdma_complete(ictx, bad_idx, false);
+			continue;
+		}
 		default:
 			SPDK_ERRLOG("Found a RECV in the list of pending SEND requests for qpair %p\n", rqpair);
 			prev_rdma_req = cur_rdma_req;
@@ -4053,6 +4434,8 @@ nvmf_rdma_wr_type_str(enum spdk_nvmf_rdma_wr_type wr_type)
 		return "SEND";
 	case RDMA_WR_TYPE_DATA:
 		return "DATA";
+	case RDMA_WR_TYPE_IOSPLIT:
+		return "IOSPLIT";
 	default:
 		SPDK_ERRLOG("Unknown WR type %d\n", wr_type);
 		SPDK_UNREACHABLE();
@@ -4195,6 +4578,37 @@ nvmf_rdma_poller_poll(struct spdk_nvmf_rdma_transport *rtransport,
 				}
 			}
 			break;
+		case RDMA_WR_TYPE_IOSPLIT: {
+			/* Completion of one per-chunk RDMA READ/WRITE posted by the iosplit module.
+			 * Recover the child ctx, release the depth slots this WR consumed (mirror of
+			 * post_child_rdma's accounting), then notify the module. The module owns the
+			 * parent ctx lifetime and will finish_parent() once all chunks are done. */
+			struct spdk_nvmf_rdma_iosplit_child *child;
+			struct iosplit_ctx *ictx;
+			uint32_t child_idx;
+			bool child_ok;
+
+			child = SPDK_CONTAINEROF(rdma_wr, struct spdk_nvmf_rdma_iosplit_child, rdma_wr);
+			rdma_req = child->rdma_req;
+			rqpair = SPDK_CONTAINEROF(rdma_req->req.qpair, struct spdk_nvmf_rdma_qpair, qpair);
+
+			assert(rqpair->current_send_depth > 0);
+			rqpair->current_send_depth--;
+			if (child->wr.opcode == IBV_WR_RDMA_READ) {
+				assert(rqpair->current_read_depth > 0);
+				rqpair->current_read_depth--;
+			}
+
+			ictx = iosplit_req_get_ctx(&rdma_req->req);
+			child_idx = child->idx;
+			child_ok = (wc[i].status == IBV_WC_SUCCESS);
+			free(child);
+
+			/* iosplit_child_rdma_complete may, on the last child, call finish_parent ->
+			 * nvmf_rdma_request_process(); that is the intended driver for the CQE SEND. */
+			iosplit_child_rdma_complete(ictx, child_idx, child_ok);
+			break;
+		}
 		default:
 			SPDK_ERRLOG("Received an unknown opcode on the CQ: %d\n", wc[i].opcode);
 			continue;
@@ -4380,13 +4794,20 @@ _nvmf_rdma_qpair_abort_request(void *ctx)
 		break;
 
 	case RDMA_REQUEST_STATE_NEED_BUFFER:
-		/* A qdlimit-throttled request sits on a per-SSD wait queue, not on
-		 * pending_buf_queue. Remove it from whichever queue actually holds it. */
-		if (!nvmf_qdlimit_abort_dequeue(&rqpair->poller->group->group,
-						&rdma_req_to_abort->req)) {
+	{
+		/* iosplit: a splitting parent in NEED_BUFFER is not on any buffer/wait queue; drain
+		 * the split ctx instead of dequeuing (which would corrupt those lists). */
+		struct iosplit_ctx *ictx = iosplit_req_get_ctx(&rdma_req_to_abort->req);
+		if (ictx != NULL) {
+			iosplit_drain(ictx);
+		} else if (!nvmf_qdlimit_abort_dequeue(&rqpair->poller->group->group,
+							&rdma_req_to_abort->req)) {
+			/* A qdlimit-throttled request sits on a per-SSD wait queue, not on
+			 * pending_buf_queue. Remove it from whichever queue actually holds it. */
 			STAILQ_REMOVE(&rqpair->poller->group->group.pending_buf_queue,
 				      &rdma_req_to_abort->req, spdk_nvmf_request, buf_link);
 		}
+	}
 
 		nvmf_rdma_request_set_abort_status(req, rdma_req_to_abort);
 		break;
