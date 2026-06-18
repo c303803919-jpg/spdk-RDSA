@@ -156,6 +156,7 @@ struct iosplit_ctx {
 	uint16_t			err_sct;	/* aggregated status (first error wins) */
 	uint16_t			err_sc;
 	bool				has_err;
+	uint32_t			dispatch_depth;	/* >0 while launching/advancing children on the stack */
 	struct iosplit_child		children[];
 };
 
@@ -189,20 +190,29 @@ iosplit_set_error(struct iosplit_ctx *ctx)
 	}
 }
 
-/* All children done. Free ctx; if not draining, emit the single CQE with aggregated status. */
+/* Free ctx and (unless draining) emit the single CQE. Called only at dispatch_depth 0 (the
+ * public entry points below guarantee this via the launch/advance depth guard), so ctx is never
+ * freed while an outer frame still holds it across a synchronous op completion. No-op until all
+ * children are done. */
 static void
 iosplit_try_complete(struct iosplit_ctx *ctx)
 {
-	struct spdk_nvmf_request *req = ctx->req;
-	const struct iosplit_transport_ops *ops = ctx->ops;
-	void *cookie = ctx->cookie;
-	bool draining = ctx->draining;
-	uint16_t sct = ctx->has_err ? ctx->err_sct : SPDK_NVME_SCT_GENERIC;
-	uint16_t sc  = ctx->has_err ? ctx->err_sc  : SPDK_NVME_SC_SUCCESS;
+	struct spdk_nvmf_request *req;
+	const struct iosplit_transport_ops *ops;
+	void *cookie;
+	bool draining;
+	uint16_t sct, sc;
 
 	if (ctx->remaining != 0) {
 		return;
 	}
+	req = ctx->req;
+	ops = ctx->ops;
+	cookie = ctx->cookie;
+	draining = ctx->draining;
+	sct = ctx->has_err ? ctx->err_sct : SPDK_NVME_SCT_GENERIC;
+	sc  = ctx->has_err ? ctx->err_sc  : SPDK_NVME_SC_SUCCESS;
+
 	req->iosplit_ctx = NULL;
 	free(ctx);
 	if (!draining) {
@@ -257,6 +267,8 @@ iosplit_start(struct spdk_nvmf_request *req, uint64_t total_length, uint64_t sta
 	if (blocks_per_chunk == 0) {
 		blocks_per_chunk = 1;
 	}
+	/* total_length is a block multiple by construction (the transport derives it from a block
+	 * count); integer division below would otherwise silently drop a partial trailing block. */
 	total_blocks = total_length / block_size;
 	n = iosplit_num_children(total_blocks, blocks_per_chunk);
 	if (n == 0) {
@@ -286,17 +298,24 @@ iosplit_start(struct spdk_nvmf_request *req, uint64_t total_length, uint64_t sta
 	g_iosplit_stats.commands_split++;
 	g_iosplit_stats.sub_ios_issued += n;
 
-	/* Launch all children (no window — QP send budget is the only cap, enforced by ops). */
+	/* Launch all children (no window — QP send budget is the only cap, enforced by ops).
+	 * dispatch_depth pins ctx for the whole launch: even if an op completes synchronously and
+	 * re-enters a completion callback that drives remaining to 0, the free is deferred until
+	 * this outermost frame unwinds below. */
+	ctx->dispatch_depth++;
 	for (i = 0; i < n; i++) {
 		iosplit_child_start(ctx, &ctx->children[i]);
 	}
-	/* A synchronous all-error path may have already driven remaining to 0. */
-	iosplit_try_complete(ctx);
+	if (--ctx->dispatch_depth == 0) {
+		iosplit_try_complete(ctx);
+	}
 	return 0;
 }
 
-void
-iosplit_child_bdev_complete(struct iosplit_ctx *ctx, uint32_t idx, bool success)
+/* Advance one child after its bdev IO completes. Does NOT finalize the parent — the public
+ * wrapper does that once the dispatch frame unwinds. */
+static void
+iosplit_advance_after_bdev(struct iosplit_ctx *ctx, uint32_t idx, bool success)
 {
 	struct iosplit_child *c = &ctx->children[idx];
 	int rc;
@@ -306,7 +325,7 @@ iosplit_child_bdev_complete(struct iosplit_ctx *ctx, uint32_t idx, bool success)
 		if (!success) {
 			iosplit_set_error(ctx);
 			iosplit_child_finish(ctx, c);
-			goto done;
+			return;
 		}
 		c->state = CHILD_RDMA;
 		rc = ctx->ops->post_child_rdma(ctx->cookie, idx, true /*to host*/,
@@ -322,12 +341,11 @@ iosplit_child_bdev_complete(struct iosplit_ctx *ctx, uint32_t idx, bool success)
 		}
 		iosplit_child_finish(ctx, c);
 	}
-done:
-	iosplit_try_complete(ctx);
 }
 
-void
-iosplit_child_rdma_complete(struct iosplit_ctx *ctx, uint32_t idx, bool success)
+/* Advance one child after its RDMA transfer completes. Does NOT finalize the parent. */
+static void
+iosplit_advance_after_rdma(struct iosplit_ctx *ctx, uint32_t idx, bool success)
 {
 	struct iosplit_child *c = &ctx->children[idx];
 	int rc;
@@ -343,7 +361,7 @@ iosplit_child_rdma_complete(struct iosplit_ctx *ctx, uint32_t idx, bool success)
 		if (!success) {
 			iosplit_set_error(ctx);
 			iosplit_child_finish(ctx, c);
-			goto done;
+			return;
 		}
 		c->state = CHILD_BDEV;
 		rc = ctx->ops->submit_child_bdev(ctx->cookie, idx, false /*write*/,
@@ -354,6 +372,28 @@ iosplit_child_rdma_complete(struct iosplit_ctx *ctx, uint32_t idx, bool success)
 			iosplit_child_finish(ctx, c);
 		}
 	}
-done:
-	iosplit_try_complete(ctx);
+}
+
+void
+iosplit_child_bdev_complete(struct iosplit_ctx *ctx, uint32_t idx, bool success)
+{
+	assert(idx < ctx->n_children);
+	/* Guard against synchronous (re-entrant) op completion freeing ctx mid-advance: bump the
+	 * depth, advance, and finalize only when this is the outermost frame. */
+	ctx->dispatch_depth++;
+	iosplit_advance_after_bdev(ctx, idx, success);
+	if (--ctx->dispatch_depth == 0) {
+		iosplit_try_complete(ctx);
+	}
+}
+
+void
+iosplit_child_rdma_complete(struct iosplit_ctx *ctx, uint32_t idx, bool success)
+{
+	assert(idx < ctx->n_children);
+	ctx->dispatch_depth++;
+	iosplit_advance_after_rdma(ctx, idx, success);
+	if (--ctx->dispatch_depth == 0) {
+		iosplit_try_complete(ctx);
+	}
 }
