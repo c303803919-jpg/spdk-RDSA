@@ -1905,6 +1905,10 @@ _nvmf_rdma_request_free(struct spdk_nvmf_rdma_request *rdma_req,
 	nvmf_rdma_request_free_data(rdma_req, rtransport);
 	rdma_req->req.length = 0;
 	rdma_req->req.iovcnt = 0;
+	/* Defensive: a split parent should already have iosplit_ctx == NULL (iosplit_try_complete
+	 * clears it before drained()/finish_parent), but clear it on every free so a recycled slot
+	 * never carries a stale ctx pointer. */
+	rdma_req->req.iosplit_ctx = NULL;
 	rdma_req->req.data = NULL;
 	rdma_req->offset = 0;
 	rdma_req->req.dif_enabled = false;
@@ -2261,12 +2265,29 @@ rdma_iosplit_finish_parent(void *cookie, uint16_t sct, uint16_t sc)
 	nvmf_rdma_request_process(rtransport, rdma_req);
 }
 
+/* Teardown counterpart to finish_parent. Called by the module when a DRAINING parent's last
+ * in-flight child completes: the split has fully drained, so reclaim the inert parent request
+ * WITHOUT posting a response WR/CQE (the qpair teardown that triggered iosplit_drain owns the
+ * abort completion). This is exactly one of the two paths that frees a split parent (the other
+ * being the normal finish_parent -> READY_TO_COMPLETE -> _nvmf_rdma_request_free flow); a drain
+ * site must never itself transition the parent to COMPLETED. */
+static void
+rdma_iosplit_drained(void *cookie)
+{
+	struct spdk_nvmf_rdma_request *rdma_req = cookie;
+	struct spdk_nvmf_rdma_transport *rtransport = rdma_iosplit_rtransport(rdma_req);
+
+	rdma_req->state = RDMA_REQUEST_STATE_COMPLETED;
+	_nvmf_rdma_request_free(rdma_req, rtransport);
+}
+
 static const struct iosplit_transport_ops g_rdma_iosplit_ops = {
 	.get_chunk_buffer	= rdma_iosplit_get_chunk_buffer,
 	.put_chunk_buffer	= rdma_iosplit_put_chunk_buffer,
 	.submit_child_bdev	= rdma_iosplit_submit_child_bdev,
 	.post_child_rdma	= rdma_iosplit_post_child_rdma,
 	.finish_parent		= rdma_iosplit_finish_parent,
+	.drained		= rdma_iosplit_drained,
 };
 
 bool
@@ -2300,7 +2321,17 @@ nvmf_rdma_request_process(struct spdk_nvmf_rdma_transport *rtransport,
 			 * settle) and skip the queue-removal below, which would corrupt those lists. */
 			struct iosplit_ctx *ictx = iosplit_req_get_ctx(&rdma_req->req);
 			if (ictx != NULL) {
+				/* One-free invariant: the split parent is freed by exactly one path —
+				 * rdma_iosplit_drained() on this drain path, or the normal COMPLETED flow
+				 * otherwise. A drain site must NEVER transition the parent to COMPLETED.
+				 * If children are still in flight, iosplit_drain() returns with the parent
+				 * inert (off all queues, still in NEED_BUFFER); the last child completion
+				 * runs rdma_iosplit_drained() which frees it once. If no children are in
+				 * flight, iosplit_drain() synchronously runs rdma_iosplit_drained(), which
+				 * has already freed the slot by the time it returns. Either way we must not
+				 * touch rdma_req again, so return without the COMPLETED transition below. */
 				iosplit_drain(ictx);
+				return false;
 			} else if (!nvmf_qdlimit_abort_dequeue(&rgroup->group, &rdma_req->req)) {
 				/* A qdlimit-throttled request sits on a per-SSD wait queue, not on
 				 * pending_buf_queue; remove it from whichever queue actually holds it. */
@@ -2404,6 +2435,18 @@ nvmf_rdma_request_process(struct spdk_nvmf_rdma_transport *rtransport,
 						(rdma_req->req.cmd->nvme_cmd.fuse != SPDK_NVME_CMD_FUSE_NONE) ||
 						!keyed_remote;
 
+				/* I2: a single per-chunk RDMA WR carries at most max_send_sge / SGL-entry
+				 * SGEs, but get_chunk_buffer can return up to NVMF_REQ_MAX_BUFFERS iovs for a
+				 * chunk (one per io_unit_size). If a chunk needs more SGEs than one WR can
+				 * hold, every chunk would fail to post — so do NOT split; fall back to the
+				 * native parse_sgl path which handles large SGLs. */
+				uint32_t io_unit = rtransport->transport.opts.io_unit_size;
+				uint32_t cfg_chunk = 0;
+				iosplit_get_config(NULL, &cfg_chunk, NULL);
+				uint32_t units_per_chunk = (io_unit != 0) ? SPDK_CEIL_DIV(cfg_chunk, io_unit) : UINT32_MAX;
+				uint32_t max_sge = spdk_min((uint32_t)SPDK_NVMF_MAX_SGL_ENTRIES, rqpair->max_send_sge);
+				bool chunk_fits_wr = (units_per_chunk <= max_sge);
+
 				/* iosplit_should_split() reads req->length, which parse_sgl normally sets. We
 				 * have not run parse_sgl yet, so populate it from the keyed SGL length first
 				 * (parse_sgl would set the identical value on the non-split fall-through). */
@@ -2411,7 +2454,7 @@ nvmf_rdma_request_process(struct spdk_nvmf_rdma_transport *rtransport,
 					rdma_req->req.length = sgl->keyed.length;
 				}
 
-				if (!excluded && iosplit_should_split(&rdma_req->req)) {
+				if (!excluded && chunk_fits_wr && iosplit_should_split(&rdma_req->req)) {
 					struct spdk_nvmf_ctrlr *ctrlr = rdma_req->req.qpair ?
 									rdma_req->req.qpair->ctrlr : NULL;
 					struct spdk_nvmf_ns *ns = (ctrlr && ctrlr->subsys) ?
@@ -4822,17 +4865,26 @@ _nvmf_rdma_qpair_abort_request(void *ctx)
 		 * the split ctx instead of dequeuing (which would corrupt those lists). */
 		struct iosplit_ctx *ictx = iosplit_req_get_ctx(&rdma_req_to_abort->req);
 		if (ictx != NULL) {
+			/* One-free invariant: the split parent is freed by exactly one path —
+			 * rdma_iosplit_drained() on this drain path, or the normal COMPLETED flow
+			 * otherwise. A drain site must NEVER drive the parent to COMPLETED itself, so
+			 * do NOT call nvmf_rdma_request_set_abort_status() on the parent here. If
+			 * children are in flight, iosplit_drain() leaves the parent inert until the last
+			 * child completion runs rdma_iosplit_drained() (frees it once); if none are in
+			 * flight, iosplit_drain() runs rdma_iosplit_drained() synchronously (already
+			 * freed on return). We still complete the abort command (req) below. */
 			iosplit_drain(ictx);
-		} else if (!nvmf_qdlimit_abort_dequeue(&rqpair->poller->group->group,
+		} else {
+			if (!nvmf_qdlimit_abort_dequeue(&rqpair->poller->group->group,
 							&rdma_req_to_abort->req)) {
-			/* A qdlimit-throttled request sits on a per-SSD wait queue, not on
-			 * pending_buf_queue. Remove it from whichever queue actually holds it. */
-			STAILQ_REMOVE(&rqpair->poller->group->group.pending_buf_queue,
-				      &rdma_req_to_abort->req, spdk_nvmf_request, buf_link);
+				/* A qdlimit-throttled request sits on a per-SSD wait queue, not on
+				 * pending_buf_queue. Remove it from whichever queue actually holds it. */
+				STAILQ_REMOVE(&rqpair->poller->group->group.pending_buf_queue,
+					      &rdma_req_to_abort->req, spdk_nvmf_request, buf_link);
+			}
+			nvmf_rdma_request_set_abort_status(req, rdma_req_to_abort);
 		}
 	}
-
-		nvmf_rdma_request_set_abort_status(req, rdma_req_to_abort);
 		break;
 
 	case RDMA_REQUEST_STATE_DATA_TRANSFER_TO_CONTROLLER_PENDING:

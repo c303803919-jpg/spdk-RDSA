@@ -23,7 +23,12 @@ struct iosplit_ctx;
  * `buffers` is an opaque per-chunk token array, sized NVMF_REQ_MAX_BUFFERS, that the module
  * never interprets: get_chunk_buffer may use it to track its own allocation (e.g. the raw
  * mempool element pointers behind each iov), and the module passes the same array back
- * unchanged to put_chunk_buffer so the transport can release exactly what it allocated. */
+ * unchanged to put_chunk_buffer so the transport can release exactly what it allocated.
+ *
+ * `finish_parent` is called once on the normal path to post the parent's CQE. `drained` is
+ * called INSTEAD of finish_parent on the teardown path (after iosplit_drain) when the last
+ * in-flight child of a draining parent completes: the transport tears down the parent request
+ * without posting a CQE (the qpair teardown owns the abort completion). */
 struct iosplit_transport_ops {
 	int  (*get_chunk_buffer)(void *cookie, uint32_t length, struct iovec *iov, int *iovcnt,
 				 void **buffers);
@@ -35,6 +40,10 @@ struct iosplit_transport_ops {
 				uint64_t offset_bytes, uint32_t length,
 				struct iovec *iov, int iovcnt);
 	void (*finish_parent)(void *cookie, uint16_t sct, uint16_t sc);
+	/* Called INSTEAD of finish_parent when a draining parent's last child completes: the
+	 * transport frees/tears down the parent request WITHOUT posting a CQE (qpair teardown owns
+	 * the abort completion). After this returns the cookie is dead. */
+	void (*drained)(void *cookie);
 };
 
 /* Global config. chunk_size/split_threshold are stored verbatim here; chunk_size is converted

@@ -218,7 +218,9 @@ iosplit_try_complete(struct iosplit_ctx *ctx)
 
 	req->iosplit_ctx = NULL;
 	free(ctx);
-	if (!draining) {
+	if (draining) {
+		ops->drained(cookie);
+	} else {
 		ops->finish_parent(cookie, sct, sc);
 	}
 }

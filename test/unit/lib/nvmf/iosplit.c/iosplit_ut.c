@@ -69,12 +69,14 @@ static int g_ncalls;
 static int g_fail_op_idx = -1;	/* idx whose submit/post returns failure; -1 = none */
 static uint16_t g_finish_sct, g_finish_sc;
 static bool g_finished;
+static bool g_drained;
 
 static void mock_reset(void)
 {
 	g_ncalls = 0;
 	g_fail_op_idx = -1;
 	g_finished = false;
+	g_drained = false;
 	g_finish_sct = g_finish_sc = 0xffff;
 }
 
@@ -110,12 +112,17 @@ static void mock_finish(void *cookie, uint16_t sct, uint16_t sc)
 	g_finish_sct = sct;
 	g_finish_sc = sc;
 }
+static void mock_drained(void *cookie)
+{
+	g_drained = true;
+}
 static const struct iosplit_transport_ops g_mock_ops = {
 	.get_chunk_buffer = mock_getbuf,
 	.put_chunk_buffer = mock_putbuf,
 	.submit_child_bdev = mock_bdev,
 	.post_child_rdma = mock_rdma,
 	.finish_parent = mock_finish,
+	.drained = mock_drained,
 };
 
 static int count_kind(int kind)
@@ -258,6 +265,7 @@ test_drain_no_finish(void)
 	iosplit_child_rdma_complete(ctx, 2, true);	/* child 2 done -> ctx freed */
 
 	CU_ASSERT(!g_finished);				/* never called finish_parent */
+	CU_ASSERT(g_drained);				/* drained() invoked instead */
 	CU_ASSERT(count_kind(OP_PUTBUF) == 3);		/* all buffers reclaimed */
 	CU_ASSERT(iosplit_req_get_ctx(&req) == NULL);	/* ctx freed after last child */
 
