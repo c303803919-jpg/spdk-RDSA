@@ -230,6 +230,39 @@ test_read_bdev_error_aggregates(void)
 	iosplit_config_cleanup();
 }
 
+static void
+test_drain_no_finish(void)
+{
+	struct spdk_nvmf_request req = {};
+	struct iosplit_ctx *ctx;
+
+	mock_reset();
+	CU_ASSERT(iosplit_set_config(true, 2048, 1024) == 0);
+	CU_ASSERT(iosplit_start(&req, 5120, 100, 512, true, &g_mock_ops, &req) == 0); /* 3 children */
+	ctx = iosplit_req_get_ctx(&req);
+	CU_ASSERT(ctx != NULL);
+
+	/* One bdev read already came back and posted its RDMA write. */
+	iosplit_child_bdev_complete(ctx, 0, true);
+	CU_ASSERT(count_kind(OP_RDMA) == 1);
+
+	/* Teardown begins: stop launching, do not finish parent. */
+	iosplit_drain(ctx);
+
+	/* In-flight children drain: their completions just reclaim buffers, never finish_parent. */
+	iosplit_child_rdma_complete(ctx, 0, true);	/* child 0 done */
+	iosplit_child_bdev_complete(ctx, 1, true);	/* posts RDMA for child 1 */
+	iosplit_child_rdma_complete(ctx, 1, true);	/* child 1 done */
+	iosplit_child_bdev_complete(ctx, 2, true);
+	iosplit_child_rdma_complete(ctx, 2, true);	/* child 2 done -> ctx freed */
+
+	CU_ASSERT(!g_finished);				/* never called finish_parent */
+	CU_ASSERT(count_kind(OP_PUTBUF) == 3);		/* all buffers reclaimed */
+	CU_ASSERT(iosplit_req_get_ctx(&req) == NULL);	/* ctx freed after last child */
+
+	iosplit_config_cleanup();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -245,6 +278,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_read_happy_path);
 	CU_ADD_TEST(suite, test_write_happy_path);
 	CU_ADD_TEST(suite, test_read_bdev_error_aggregates);
+	CU_ADD_TEST(suite, test_drain_no_finish);
 
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();

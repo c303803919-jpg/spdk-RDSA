@@ -397,3 +397,18 @@ iosplit_child_rdma_complete(struct iosplit_ctx *ctx, uint32_t idx, bool success)
 		iosplit_try_complete(ctx);
 	}
 }
+
+void
+iosplit_drain(struct iosplit_ctx *ctx)
+{
+	if (ctx == NULL) {
+		return;
+	}
+	/* Stop the parent from being completed normally. In-flight children keep running; their
+	 * completion callbacks reclaim resources and decrement remaining via iosplit_child_finish.
+	 * When the last in-flight child drains, iosplit_try_complete frees ctx WITHOUT calling
+	 * finish_parent (the transport teardown owns the CQE/abort for this request). */
+	ctx->draining = true;
+	/* If nothing is in flight (all children already DONE), complete the free now. */
+	iosplit_try_complete(ctx);
+}
