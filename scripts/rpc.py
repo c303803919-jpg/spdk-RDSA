@@ -2614,6 +2614,36 @@ Format: 'user:u1 secret:s1 muser:mu1 msecret:ms1,user:u2 secret:s2 muser:mu2 mse
     p.add_argument('bdev_name', help='Backing bdev (SSD) name')
     p.set_defaults(func=nvmf_qdlimit_get_stats)
 
+    def nvmf_iosplit_set_config(args):
+        print_dict(rpc.nvmf.nvmf_iosplit_set_config(args.client, enable=args.enable,
+                                                    chunk_size=args.chunk_size,
+                                                    split_threshold=args.split_threshold))
+
+    p = subparsers.add_parser('nvmf_iosplit_set_config',
+                              help='Configure NVMe-oF/RDMA large-IO splitting (iosplit)')
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument('--enable', dest='enable', action='store_true', help='Enable splitting')
+    g.add_argument('--disable', dest='enable', action='store_false', help='Disable splitting')
+    p.add_argument('--chunk-size', dest='chunk_size', type=int,
+                   help='Per-child chunk size in bytes (omit to keep current; must be > 0)')
+    p.add_argument('--split-threshold', dest='split_threshold', type=int,
+                   help='Only split commands larger than this many bytes (omit to keep current; > 0)')
+    p.set_defaults(func=nvmf_iosplit_set_config)
+
+    def nvmf_iosplit_get_config(args):
+        print_dict(rpc.nvmf.nvmf_iosplit_get_config(args.client))
+
+    p = subparsers.add_parser('nvmf_iosplit_get_config',
+                              help='Get current iosplit config (enable, chunk_size, split_threshold)')
+    p.set_defaults(func=nvmf_iosplit_get_config)
+
+    def nvmf_iosplit_get_stats(args):
+        print_dict(rpc.nvmf.nvmf_iosplit_get_stats(args.client))
+
+    p = subparsers.add_parser('nvmf_iosplit_get_stats',
+                              help='Get iosplit stats (commands_split, sub_ios_issued)')
+    p.set_defaults(func=nvmf_iosplit_get_stats)
+
     # pmem
     def bdev_pmem_create_pool(args):
         num_blocks = int((args.total_size * 1024 * 1024) / args.block_size)
