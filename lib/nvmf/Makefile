@@ -12,7 +12,7 @@ SO_MINOR := 0
 C_SRCS = ctrlr.c ctrlr_discovery.c ctrlr_bdev.c \
 	 subsystem.c nvmf.c nvmf_rpc.c transport.c tcp.c
 
-C_SRCS-$(CONFIG_RDMA) += rdma.c qdlimit.c
+C_SRCS-$(CONFIG_RDMA) += rdma.c qdlimit.c iosplit.c
 LIBNAME = nvmf
 LOCAL_SYS_LIBS =
 ifeq ($(CONFIG_RDMA),y)
