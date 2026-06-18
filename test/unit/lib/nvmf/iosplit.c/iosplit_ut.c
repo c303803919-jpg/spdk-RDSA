@@ -197,6 +197,39 @@ test_write_happy_path(void)
 	iosplit_config_cleanup();
 }
 
+static void
+test_read_bdev_error_aggregates(void)
+{
+	struct spdk_nvmf_request req = {};
+	struct iosplit_ctx *ctx;
+
+	mock_reset();
+	CU_ASSERT(iosplit_set_config(true, 2048, 1024) == 0);
+	CU_ASSERT(iosplit_start(&req, 5120, 100, 512, true, &g_mock_ops, &req) == 0); /* 3 children */
+	ctx = iosplit_req_get_ctx(&req);
+	CU_ASSERT(ctx != NULL);
+
+	/* Child 1 bdev read fails: no RDMA for it, buffer freed, error recorded. */
+	iosplit_child_bdev_complete(ctx, 1, false);
+	/* Children 0 and 2 succeed -> RDMA write posted (2 of them). */
+	iosplit_child_bdev_complete(ctx, 0, true);
+	iosplit_child_bdev_complete(ctx, 2, true);
+	CU_ASSERT(count_kind(OP_RDMA) == 2);
+	CU_ASSERT(!g_finished);
+
+	iosplit_child_rdma_complete(ctx, 0, true);
+	iosplit_child_rdma_complete(ctx, 2, true);
+	CU_ASSERT(g_finished);
+	/* First error wins -> internal device error. */
+	CU_ASSERT(g_finish_sct == SPDK_NVME_SCT_GENERIC);
+	CU_ASSERT(g_finish_sc == SPDK_NVME_SC_INTERNAL_DEVICE_ERROR);
+	/* Every child freed its buffer exactly once (3 gets, 3 puts). */
+	CU_ASSERT(count_kind(OP_GETBUF) == 3);
+	CU_ASSERT(count_kind(OP_PUTBUF) == 3);
+
+	iosplit_config_cleanup();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -211,6 +244,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_split_math);
 	CU_ADD_TEST(suite, test_read_happy_path);
 	CU_ADD_TEST(suite, test_write_happy_path);
+	CU_ADD_TEST(suite, test_read_bdev_error_aggregates);
 
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();
