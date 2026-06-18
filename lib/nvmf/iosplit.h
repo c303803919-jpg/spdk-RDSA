@@ -31,7 +31,9 @@ struct iosplit_transport_ops {
 	void (*finish_parent)(void *cookie, uint16_t sct, uint16_t sc);
 };
 
-/* Global config. chunk_size and split_threshold are clamped to >= 1 block worth at start time. */
+/* Global config. chunk_size/split_threshold are stored verbatim here; chunk_size is converted
+ * to a >= 1 block count at split start (iosplit_start). set_config rejects a zero chunk_size or
+ * split_threshold (-EINVAL). */
 int  iosplit_set_config(bool enable, uint32_t chunk_size, uint32_t split_threshold);
 void iosplit_get_config(bool *enable, uint32_t *chunk_size, uint32_t *split_threshold);
 void iosplit_config_cleanup(void);
@@ -42,8 +44,9 @@ struct iosplit_stats {
 };
 void iosplit_get_stats(struct iosplit_stats *out);
 
-/* True if this command should be split given the current config. Pure function of req fields
- * (READ/WRITE, not fused, has data, length > threshold) + global config. */
+/* True if this command should be split given the current config: enabled, READ/WRITE opcode,
+ * carries data, and length > threshold. Fused/DIF/in-capsule exclusion is enforced at the
+ * transport hook before calling this (those fields are not reachable from the generic req). */
 bool iosplit_should_split(struct spdk_nvmf_request *req);
 
 /* Pure split math (block-based — single source of truth). blocks_per_chunk >= 1. */

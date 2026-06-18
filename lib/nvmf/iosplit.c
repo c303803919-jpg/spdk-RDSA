@@ -83,6 +83,8 @@ iosplit_child_range(uint32_t idx, uint64_t total_blocks, uint32_t blocks_per_chu
 		    uint64_t *rel_offset_blocks, uint32_t *num_blocks,
 		    uint64_t *offset_bytes, uint32_t *length)
 {
+	/* nb <= blocks_per_chunk, so length == nb * block_size <= chunk_size, which is itself a
+	 * uint32_t config value — the 32-bit product below cannot overflow. */
 	uint64_t off = (uint64_t)idx * blocks_per_chunk;
 	uint64_t remain = (off < total_blocks) ? (total_blocks - off) : 0;
 	uint32_t nb = (uint32_t)spdk_min(remain, (uint64_t)blocks_per_chunk);
