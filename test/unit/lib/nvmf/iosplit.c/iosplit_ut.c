@@ -160,6 +160,43 @@ test_read_happy_path(void)
 	iosplit_config_cleanup();
 }
 
+static void
+test_write_happy_path(void)
+{
+	struct spdk_nvmf_request req = {};
+	struct iosplit_ctx *ctx;
+	uint32_t i;
+
+	mock_reset();
+	/* 4 blocks * 512 = 2048 bytes, chunk 2 blocks (1024) -> 2 children. */
+	CU_ASSERT(iosplit_set_config(true, 1024, 512) == 0);
+	CU_ASSERT(iosplit_start(&req, 2048, 50, 512, false /*write*/, &g_mock_ops, &req) == 0);
+
+	ctx = iosplit_req_get_ctx(&req);
+	CU_ASSERT(ctx != NULL);
+	/* Write: each child gets a buffer then an RDMA READ (pull); no bdev yet. */
+	CU_ASSERT(count_kind(OP_GETBUF) == 2);
+	CU_ASSERT(count_kind(OP_RDMA) == 2);
+	CU_ASSERT(count_kind(OP_BDEV) == 0);
+	/* RDMA was a pull (to_host == false). */
+	CU_ASSERT(g_calls[1].kind == OP_RDMA && g_calls[1].flag == false);
+
+	/* Complete each RDMA read -> triggers bdev WRITE. */
+	for (i = 0; i < 2; i++) { iosplit_child_rdma_complete(ctx, i, true); }
+	CU_ASSERT(count_kind(OP_BDEV) == 2);
+	/* bdev op was a write (is_read == false). */
+	CU_ASSERT(!g_finished);
+
+	/* Complete each bdev write -> frees buffer, finishes parent. */
+	for (i = 0; i < 2; i++) { iosplit_child_bdev_complete(ctx, i, true); }
+	CU_ASSERT(count_kind(OP_PUTBUF) == 2);
+	CU_ASSERT(g_finished);
+	CU_ASSERT(g_finish_sc == SPDK_NVME_SC_SUCCESS);
+	CU_ASSERT(iosplit_req_get_ctx(&req) == NULL);
+
+	iosplit_config_cleanup();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -173,6 +210,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_config_set_get);
 	CU_ADD_TEST(suite, test_split_math);
 	CU_ADD_TEST(suite, test_read_happy_path);
+	CU_ADD_TEST(suite, test_write_happy_path);
 
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();
