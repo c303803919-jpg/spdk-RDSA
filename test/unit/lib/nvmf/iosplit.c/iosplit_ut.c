@@ -78,7 +78,8 @@ static void mock_reset(void)
 	g_finish_sct = g_finish_sc = 0xffff;
 }
 
-static int mock_getbuf(void *cookie, uint32_t length, struct iovec *iov, int *iovcnt)
+static int mock_getbuf(void *cookie, uint32_t length, struct iovec *iov, int *iovcnt,
+		       void **buffers)
 {
 	g_calls[g_ncalls++] = (struct mock_call){.kind = OP_GETBUF, .len = length};
 	iov[0].iov_base = (void *)0x1000;
@@ -86,7 +87,7 @@ static int mock_getbuf(void *cookie, uint32_t length, struct iovec *iov, int *io
 	*iovcnt = 1;
 	return 0;
 }
-static void mock_putbuf(void *cookie, struct iovec *iov, int iovcnt)
+static void mock_putbuf(void *cookie, struct iovec *iov, int iovcnt, void **buffers)
 {
 	g_calls[g_ncalls++] = (struct mock_call){.kind = OP_PUTBUF};
 }

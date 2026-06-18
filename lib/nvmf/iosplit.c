@@ -141,6 +141,9 @@ struct iosplit_child {
 	uint32_t			length;
 	struct iovec			iov[NVMF_REQ_MAX_BUFFERS];
 	int				iovcnt;
+	/* Opaque per-chunk buffer tokens owned by the transport for this child's lifetime; the
+	 * module passes them unchanged from get_chunk_buffer to put_chunk_buffer. */
+	void				*buffers[NVMF_REQ_MAX_BUFFERS];
 	bool				buf_held;
 };
 
@@ -171,7 +174,7 @@ static void
 iosplit_child_finish(struct iosplit_ctx *ctx, struct iosplit_child *c)
 {
 	if (c->buf_held) {
-		ctx->ops->put_chunk_buffer(ctx->cookie, c->iov, c->iovcnt);
+		ctx->ops->put_chunk_buffer(ctx->cookie, c->iov, c->iovcnt, c->buffers);
 		c->buf_held = false;
 	}
 	c->state = CHILD_DONE;
@@ -226,7 +229,7 @@ iosplit_child_start(struct iosplit_ctx *ctx, struct iosplit_child *c)
 {
 	int rc;
 
-	rc = ctx->ops->get_chunk_buffer(ctx->cookie, c->length, c->iov, &c->iovcnt);
+	rc = ctx->ops->get_chunk_buffer(ctx->cookie, c->length, c->iov, &c->iovcnt, c->buffers);
 	if (rc != 0) {
 		iosplit_set_error(ctx);
 		iosplit_child_finish(ctx, c);

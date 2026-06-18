@@ -2013,31 +2013,32 @@ rdma_iosplit_rtransport(struct spdk_nvmf_rdma_request *rdma_req)
 }
 
 /* Allocate `length` bytes of data buffer for one chunk from the transport pool and fill iov.
- * Mirrors nvmf_request_set_buffer()'s alignment, but operates on a caller-supplied iov set and
- * tracks the raw pool pointers in *out_buffers so they can be returned verbatim later. */
+ * Mirrors the core nvmf_request_set_buffer(): each iov_base is the pool element rounded up to
+ * NVMF_DATA_BUFFER_ALIGNMENT, but the RAW pool element pointer is stashed in buffers[i] so it
+ * can be returned to the pool verbatim. Mempool elements are only cache-line aligned, so the
+ * rounded-up iov_base is generally NOT the element address and must never be freed directly. */
 static int
-rdma_iosplit_get_chunk_buffer(void *cookie, uint32_t length, struct iovec *iov, int *iovcnt)
+rdma_iosplit_get_chunk_buffer(void *cookie, uint32_t length, struct iovec *iov, int *iovcnt,
+			      void **buffers)
 {
 	struct spdk_nvmf_rdma_request *rdma_req = cookie;
 	struct spdk_nvmf_rdma_transport *rtransport = rdma_iosplit_rtransport(rdma_req);
 	uint32_t io_unit_size = rtransport->transport.opts.io_unit_size;
 	uint32_t num_buffers, i;
-	void *raw[NVMF_REQ_MAX_BUFFERS];
 
 	num_buffers = SPDK_CEIL_DIV(length, io_unit_size);
 	if (num_buffers == 0 || num_buffers > NVMF_REQ_MAX_BUFFERS) {
 		return -EINVAL;
 	}
 
-	if (spdk_mempool_get_bulk(rtransport->data_buf_pool, raw, num_buffers)) {
+	if (spdk_mempool_get_bulk(rtransport->data_buf_pool, buffers, num_buffers)) {
 		return -ENOMEM;
 	}
 
-	/* No separate bookkeeping for the raw pointers is needed: put_chunk_buffer receives the same
-	 * iov back and recovers each pool element by masking the aligned iov_base down to the
-	 * NVMF_DATA_BUFFER_ALIGNMENT boundary (the original mempool element address). */
+	/* Keep the raw element in buffers[i] (mirrors core's req->buffers[i]); expose the aligned
+	 * address through iov[i].iov_base for the DMA. */
 	for (i = 0; i < num_buffers; i++) {
-		iov[i].iov_base = (void *)((uintptr_t)(raw[i] + NVMF_DATA_BUFFER_MASK) &
+		iov[i].iov_base = (void *)((uintptr_t)((char *)buffers[i] + NVMF_DATA_BUFFER_MASK) &
 					   ~NVMF_DATA_BUFFER_MASK);
 		iov[i].iov_len = spdk_min(length, io_unit_size);
 		length -= iov[i].iov_len;
@@ -2048,23 +2049,19 @@ rdma_iosplit_get_chunk_buffer(void *cookie, uint32_t length, struct iovec *iov, 
 	return 0;
 }
 
-/* Free a chunk's data buffers. The module returns the same iov it received from
- * get_chunk_buffer. Each iov_base was aligned up from a pool buffer by at most
- * NVMF_DATA_BUFFER_MASK bytes; recover the pool pointer by masking back down. This relies on
- * data_buf_pool elements being (io_unit_size + NVMF_DATA_BUFFER_ALIGNMENT) and aligned such
- * that masking the aligned address recovers the original element (same trick the core uses in
- * spdk_nvmf_request_free_buffers via spdk_mempool_put on the masked pointer). */
+/* Free a chunk's data buffers. buffers[] holds the raw pool element pointers returned verbatim
+ * by get_chunk_buffer; release exactly those to data_buf_pool (mirrors the core's
+ * spdk_nvmf_request_free_buffers, which puts req->buffers[i] — never the masked iov_base). */
 static void
-rdma_iosplit_put_chunk_buffer(void *cookie, struct iovec *iov, int iovcnt)
+rdma_iosplit_put_chunk_buffer(void *cookie, struct iovec *iov, int iovcnt, void **buffers)
 {
 	struct spdk_nvmf_rdma_request *rdma_req = cookie;
 	struct spdk_nvmf_rdma_transport *rtransport = rdma_iosplit_rtransport(rdma_req);
 	int i;
 
 	for (i = 0; i < iovcnt; i++) {
-		void *buf = (void *)((uintptr_t)iov[i].iov_base & ~NVMF_DATA_BUFFER_MASK);
-
-		spdk_mempool_put(rtransport->data_buf_pool, buf);
+		spdk_mempool_put(rtransport->data_buf_pool, buffers[i]);
+		buffers[i] = NULL;
 		iov[i].iov_base = NULL;
 		iov[i].iov_len = 0;
 	}
@@ -4602,11 +4599,37 @@ nvmf_rdma_poller_poll(struct spdk_nvmf_rdma_transport *rtransport,
 			ictx = iosplit_req_get_ctx(&rdma_req->req);
 			child_idx = child->idx;
 			child_ok = (wc[i].status == IBV_WC_SUCCESS);
+
+			/* This case fully owns the completion and frees `child` (whose embedded rdma_wr is
+			 * wc[i].wr_id). The shared post-switch error handler below derefs wc->wr_id->type via
+			 * nvmf_rdma_log_wc_status(), which would be a use-after-free on a failed IOSPLIT
+			 * completion once `child` is freed. So on failure do the equivalent error handling
+			 * HERE while child is still valid, then `continue` to skip the shared handler. */
+			if (spdk_unlikely(!child_ok)) {
+				nvmf_rdma_update_ibv_state(rqpair);
+				nvmf_rdma_log_wc_status(rqpair, &wc[i]);
+			}
+
 			free(child);
 
 			/* iosplit_child_rdma_complete may, on the last child, call finish_parent ->
 			 * nvmf_rdma_request_process(); that is the intended driver for the CQE SEND. */
 			iosplit_child_rdma_complete(ictx, child_idx, child_ok);
+
+			if (spdk_unlikely(!child_ok)) {
+				error = true;
+				if (rqpair->qpair.state == SPDK_NVMF_QPAIR_ACTIVE) {
+					spdk_nvmf_qpair_disconnect(&rqpair->qpair, NULL, NULL);
+				} else {
+					nvmf_rdma_destroy_drained_qpair(rqpair);
+				}
+				/* continue (not break): never fall through to the shared error handler, which
+				 * would re-deref the now-freed wr_id. */
+				continue;
+			}
+			/* Success: break to the shared tail (process_pending + drained-qpair check). The
+			 * shared error block is guarded by wc[i].status, so it is a no-op here and never
+			 * touches the freed wr_id. */
 			break;
 		}
 		default:

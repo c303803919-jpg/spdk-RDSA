@@ -18,10 +18,16 @@ struct iosplit_ctx;
  * `cookie` is the opaque transport request handle, passed back to every op unchanged. All
  * submit/post ops are asynchronous: on completion the transport MUST invoke the matching
  * iosplit_child_*_complete() with the same (ctx, idx). Return 0 on accept, negative errno on
- * synchronous failure (the module treats that child as failed). */
+ * synchronous failure (the module treats that child as failed).
+ *
+ * `buffers` is an opaque per-chunk token array, sized NVMF_REQ_MAX_BUFFERS, that the module
+ * never interprets: get_chunk_buffer may use it to track its own allocation (e.g. the raw
+ * mempool element pointers behind each iov), and the module passes the same array back
+ * unchanged to put_chunk_buffer so the transport can release exactly what it allocated. */
 struct iosplit_transport_ops {
-	int  (*get_chunk_buffer)(void *cookie, uint32_t length, struct iovec *iov, int *iovcnt);
-	void (*put_chunk_buffer)(void *cookie, struct iovec *iov, int iovcnt);
+	int  (*get_chunk_buffer)(void *cookie, uint32_t length, struct iovec *iov, int *iovcnt,
+				 void **buffers);
+	void (*put_chunk_buffer)(void *cookie, struct iovec *iov, int iovcnt, void **buffers);
 	int  (*submit_child_bdev)(void *cookie, uint32_t idx, bool is_read,
 				  uint64_t offset_blocks, uint32_t num_blocks,
 				  struct iovec *iov, int iovcnt);
