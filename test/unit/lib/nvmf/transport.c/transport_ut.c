@@ -90,6 +90,40 @@ DEFINE_STUB(ut_transport_listen, int, (struct spdk_nvmf_transport *transport,
 DEFINE_STUB_V(ut_transport_stop_listen, (struct spdk_nvmf_transport *transport,
 		const struct spdk_nvme_transport_id *trid));
 DEFINE_STUB(spdk_mempool_lookup, struct spdk_mempool *, (const char *name), NULL);
+DEFINE_STUB(spdk_bdev_writev_blocks, int,
+	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+	     struct iovec *iov, int iovcnt, uint64_t offset_blocks, uint64_t num_blocks,
+	     spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
+DEFINE_STUB(spdk_bdev_readv_blocks, int,
+	    (struct spdk_bdev_desc *desc, struct spdk_io_channel *ch,
+	     struct iovec *iov, int iovcnt, uint64_t offset_blocks, uint64_t num_blocks,
+	     spdk_bdev_io_completion_cb cb, void *cb_arg), 0);
+DEFINE_STUB(spdk_bdev_get_block_size, uint32_t, (const struct spdk_bdev *bdev), 512);
+DEFINE_STUB_V(spdk_bdev_free_io, (struct spdk_bdev_io *bdev_io));
+
+DEFINE_STUB(nvmf_qdlimit_admit, enum nvmf_qdlimit_status,
+	    (struct spdk_nvmf_transport_poll_group *group, struct spdk_nvmf_request *req),
+	    NVMF_QDLIMIT_ADMIT);
+DEFINE_STUB_V(nvmf_qdlimit_release,
+	      (struct spdk_nvmf_transport_poll_group *group, struct spdk_nvmf_request *req));
+DEFINE_STUB(nvmf_qdlimit_abort_dequeue, bool,
+	    (struct spdk_nvmf_transport_poll_group *group, struct spdk_nvmf_request *req), false);
+DEFINE_STUB_V(nvmf_qdlimit_pg_init, (struct spdk_nvmf_transport_poll_group *group));
+DEFINE_STUB_V(nvmf_qdlimit_pg_fini, (struct spdk_nvmf_transport_poll_group *group));
+
+DEFINE_STUB_V(iosplit_get_config,
+	      (bool *enable, uint32_t *chunk_size, uint32_t *split_threshold));
+DEFINE_STUB(iosplit_should_split, bool, (struct spdk_nvmf_request *req), false);
+DEFINE_STUB(iosplit_start, int,
+	    (struct spdk_nvmf_request *req, uint64_t total_length, uint64_t start_lba,
+	     uint32_t block_size, bool is_read, const struct iosplit_transport_ops *ops,
+	     void *cookie), -ENOTSUP);
+DEFINE_STUB(iosplit_req_get_ctx, struct iosplit_ctx *, (struct spdk_nvmf_request *req), NULL);
+DEFINE_STUB_V(iosplit_child_bdev_complete,
+	      (struct iosplit_ctx *ctx, uint32_t idx, bool success));
+DEFINE_STUB_V(iosplit_child_rdma_complete,
+	      (struct iosplit_ctx *ctx, uint32_t idx, bool success));
+DEFINE_STUB_V(iosplit_drain, (struct iosplit_ctx *ctx));
 
 /* ibv_reg_mr can be a macro, need to undefine it */
 #ifdef ibv_reg_mr
