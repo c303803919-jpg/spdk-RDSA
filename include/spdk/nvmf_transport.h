@@ -79,6 +79,7 @@ struct spdk_nvmf_request {
 	bool				data_from_pool;
 	bool				dif_enabled;
 	bool				qdlimit_charged; /* holds a qdlimit slot, released exactly once */
+	void				*iosplit_ctx;	/* opaque iosplit parent ctx; NULL when not splitting */
 	void				*data;
 	union nvmf_h2c_msg		*cmd;
 	union nvmf_c2h_msg		*rsp;

@@ -124,3 +124,236 @@ iosplit_should_split(struct spdk_nvmf_request *req)
 	}
 	return true;
 }
+
+enum iosplit_child_state {
+	CHILD_INIT = 0,
+	CHILD_BDEV,	/* bdev IO in flight */
+	CHILD_RDMA,	/* RDMA transfer in flight */
+	CHILD_DONE,
+};
+
+struct iosplit_child {
+	uint32_t			idx;
+	enum iosplit_child_state	state;
+	uint64_t			rel_offset_blocks;
+	uint32_t			num_blocks;
+	uint64_t			offset_bytes;
+	uint32_t			length;
+	struct iovec			iov[NVMF_REQ_MAX_BUFFERS];
+	int				iovcnt;
+	bool				buf_held;
+};
+
+struct iosplit_ctx {
+	struct spdk_nvmf_request	*req;
+	const struct iosplit_transport_ops *ops;
+	void				*cookie;
+	bool				is_read;
+	uint64_t			start_lba;
+	uint32_t			n_children;
+	uint32_t			remaining;	/* children not yet CHILD_DONE */
+	bool				draining;
+	uint16_t			err_sct;	/* aggregated status (first error wins) */
+	uint16_t			err_sc;
+	bool				has_err;
+	struct iosplit_child		children[];
+};
+
+struct iosplit_ctx *
+iosplit_req_get_ctx(struct spdk_nvmf_request *req)
+{
+	return req ? (struct iosplit_ctx *)req->iosplit_ctx : NULL;
+}
+
+/* Release a child's buffer (once) and mark it done; decrement the parent counter. */
+static void
+iosplit_child_finish(struct iosplit_ctx *ctx, struct iosplit_child *c)
+{
+	if (c->buf_held) {
+		ctx->ops->put_chunk_buffer(ctx->cookie, c->iov, c->iovcnt);
+		c->buf_held = false;
+	}
+	c->state = CHILD_DONE;
+	assert(ctx->remaining > 0);
+	ctx->remaining--;
+}
+
+/* Record the first child error as the parent's NVMe status. */
+static void
+iosplit_set_error(struct iosplit_ctx *ctx)
+{
+	if (!ctx->has_err) {
+		ctx->has_err = true;
+		ctx->err_sct = SPDK_NVME_SCT_GENERIC;
+		ctx->err_sc = SPDK_NVME_SC_INTERNAL_DEVICE_ERROR;
+	}
+}
+
+/* All children done. Free ctx; if not draining, emit the single CQE with aggregated status. */
+static void
+iosplit_try_complete(struct iosplit_ctx *ctx)
+{
+	struct spdk_nvmf_request *req = ctx->req;
+	const struct iosplit_transport_ops *ops = ctx->ops;
+	void *cookie = ctx->cookie;
+	bool draining = ctx->draining;
+	uint16_t sct = ctx->has_err ? ctx->err_sct : SPDK_NVME_SCT_GENERIC;
+	uint16_t sc  = ctx->has_err ? ctx->err_sc  : SPDK_NVME_SC_SUCCESS;
+
+	if (ctx->remaining != 0) {
+		return;
+	}
+	req->iosplit_ctx = NULL;
+	free(ctx);
+	if (!draining) {
+		ops->finish_parent(cookie, sct, sc);
+	}
+}
+
+/* Kick stage 1 for a child: read -> bdev read; write -> RDMA read (pull from host). */
+static void
+iosplit_child_start(struct iosplit_ctx *ctx, struct iosplit_child *c)
+{
+	int rc;
+
+	rc = ctx->ops->get_chunk_buffer(ctx->cookie, c->length, c->iov, &c->iovcnt);
+	if (rc != 0) {
+		iosplit_set_error(ctx);
+		iosplit_child_finish(ctx, c);
+		return;
+	}
+	c->buf_held = true;
+
+	if (ctx->is_read) {
+		c->state = CHILD_BDEV;
+		rc = ctx->ops->submit_child_bdev(ctx->cookie, c->idx, true,
+						 ctx->start_lba + c->rel_offset_blocks, c->num_blocks,
+						 c->iov, c->iovcnt);
+	} else {
+		c->state = CHILD_RDMA;
+		rc = ctx->ops->post_child_rdma(ctx->cookie, c->idx, false /*from host*/,
+					       c->offset_bytes, c->length, c->iov, c->iovcnt);
+	}
+	if (rc != 0) {
+		iosplit_set_error(ctx);
+		iosplit_child_finish(ctx, c);
+	}
+}
+
+int
+iosplit_start(struct spdk_nvmf_request *req, uint64_t total_length, uint64_t start_lba,
+	      uint32_t block_size, bool is_read,
+	      const struct iosplit_transport_ops *ops, void *cookie)
+{
+	struct iosplit_ctx *ctx;
+	uint32_t chunk_size, blocks_per_chunk, n, i;
+	uint64_t total_blocks;
+
+	iosplit_get_config(NULL, &chunk_size, NULL);
+	if (block_size == 0) {
+		return -EINVAL;
+	}
+	blocks_per_chunk = chunk_size / block_size;
+	if (blocks_per_chunk == 0) {
+		blocks_per_chunk = 1;
+	}
+	total_blocks = total_length / block_size;
+	n = iosplit_num_children(total_blocks, blocks_per_chunk);
+	if (n == 0) {
+		return -EINVAL;
+	}
+
+	ctx = calloc(1, sizeof(*ctx) + (size_t)n * sizeof(struct iosplit_child));
+	if (ctx == NULL) {
+		return -ENOMEM;
+	}
+	ctx->req = req;
+	ctx->ops = ops;
+	ctx->cookie = cookie;
+	ctx->is_read = is_read;
+	ctx->start_lba = start_lba;
+	ctx->n_children = n;
+	ctx->remaining = n;
+	req->iosplit_ctx = ctx;
+
+	for (i = 0; i < n; i++) {
+		struct iosplit_child *c = &ctx->children[i];
+		c->idx = i;
+		iosplit_child_range(i, total_blocks, blocks_per_chunk, block_size,
+				    &c->rel_offset_blocks, &c->num_blocks, &c->offset_bytes, &c->length);
+	}
+
+	g_iosplit_stats.commands_split++;
+	g_iosplit_stats.sub_ios_issued += n;
+
+	/* Launch all children (no window — QP send budget is the only cap, enforced by ops). */
+	for (i = 0; i < n; i++) {
+		iosplit_child_start(ctx, &ctx->children[i]);
+	}
+	/* A synchronous all-error path may have already driven remaining to 0. */
+	iosplit_try_complete(ctx);
+	return 0;
+}
+
+void
+iosplit_child_bdev_complete(struct iosplit_ctx *ctx, uint32_t idx, bool success)
+{
+	struct iosplit_child *c = &ctx->children[idx];
+	int rc;
+
+	if (ctx->is_read) {
+		/* Read: bdev done -> post RDMA WRITE to host. */
+		if (!success) {
+			iosplit_set_error(ctx);
+			iosplit_child_finish(ctx, c);
+			goto done;
+		}
+		c->state = CHILD_RDMA;
+		rc = ctx->ops->post_child_rdma(ctx->cookie, idx, true /*to host*/,
+					       c->offset_bytes, c->length, c->iov, c->iovcnt);
+		if (rc != 0) {
+			iosplit_set_error(ctx);
+			iosplit_child_finish(ctx, c);
+		}
+	} else {
+		/* Write: bdev write done -> child complete. */
+		if (!success) {
+			iosplit_set_error(ctx);
+		}
+		iosplit_child_finish(ctx, c);
+	}
+done:
+	iosplit_try_complete(ctx);
+}
+
+void
+iosplit_child_rdma_complete(struct iosplit_ctx *ctx, uint32_t idx, bool success)
+{
+	struct iosplit_child *c = &ctx->children[idx];
+	int rc;
+
+	if (ctx->is_read) {
+		/* Read: RDMA WRITE ACKed -> child complete. */
+		if (!success) {
+			iosplit_set_error(ctx);
+		}
+		iosplit_child_finish(ctx, c);
+	} else {
+		/* Write: RDMA READ (pull) done -> submit bdev write. */
+		if (!success) {
+			iosplit_set_error(ctx);
+			iosplit_child_finish(ctx, c);
+			goto done;
+		}
+		c->state = CHILD_BDEV;
+		rc = ctx->ops->submit_child_bdev(ctx->cookie, idx, false /*write*/,
+						 ctx->start_lba + c->rel_offset_blocks, c->num_blocks,
+						 c->iov, c->iovcnt);
+		if (rc != 0) {
+			iosplit_set_error(ctx);
+			iosplit_child_finish(ctx, c);
+		}
+	}
+done:
+	iosplit_try_complete(ctx);
+}

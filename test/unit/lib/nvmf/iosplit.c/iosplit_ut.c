@@ -56,6 +56,110 @@ test_split_math(void)
 	CU_ASSERT(iosplit_num_children(5, 0) == 5);
 }
 
+/* ---- mock transport ops ---- */
+struct mock_call {
+	enum { OP_GETBUF, OP_PUTBUF, OP_BDEV, OP_RDMA, OP_FINISH } kind;
+	uint32_t idx;
+	bool flag;		/* is_read for BDEV, to_host for RDMA */
+	uint64_t off;
+	uint32_t len;
+};
+static struct mock_call g_calls[64];
+static int g_ncalls;
+static int g_fail_op_idx = -1;	/* idx whose submit/post returns failure; -1 = none */
+static uint16_t g_finish_sct, g_finish_sc;
+static bool g_finished;
+
+static void mock_reset(void)
+{
+	g_ncalls = 0;
+	g_fail_op_idx = -1;
+	g_finished = false;
+	g_finish_sct = g_finish_sc = 0xffff;
+}
+
+static int mock_getbuf(void *cookie, uint32_t length, struct iovec *iov, int *iovcnt)
+{
+	g_calls[g_ncalls++] = (struct mock_call){.kind = OP_GETBUF, .len = length};
+	iov[0].iov_base = (void *)0x1000;
+	iov[0].iov_len = length;
+	*iovcnt = 1;
+	return 0;
+}
+static void mock_putbuf(void *cookie, struct iovec *iov, int iovcnt)
+{
+	g_calls[g_ncalls++] = (struct mock_call){.kind = OP_PUTBUF};
+}
+static int mock_bdev(void *cookie, uint32_t idx, bool is_read, uint64_t off, uint32_t nb,
+		     struct iovec *iov, int iovcnt)
+{
+	g_calls[g_ncalls++] = (struct mock_call){.kind = OP_BDEV, .idx = idx, .flag = is_read, .off = off, .len = nb};
+	return ((int)idx == g_fail_op_idx) ? -EIO : 0;
+}
+static int mock_rdma(void *cookie, uint32_t idx, bool to_host, uint64_t off, uint32_t len,
+		     struct iovec *iov, int iovcnt)
+{
+	g_calls[g_ncalls++] = (struct mock_call){.kind = OP_RDMA, .idx = idx, .flag = to_host, .off = off, .len = len};
+	return ((int)idx == g_fail_op_idx) ? -EIO : 0;
+}
+static void mock_finish(void *cookie, uint16_t sct, uint16_t sc)
+{
+	g_calls[g_ncalls++] = (struct mock_call){.kind = OP_FINISH};
+	g_finished = true;
+	g_finish_sct = sct;
+	g_finish_sc = sc;
+}
+static const struct iosplit_transport_ops g_mock_ops = {
+	.get_chunk_buffer = mock_getbuf,
+	.put_chunk_buffer = mock_putbuf,
+	.submit_child_bdev = mock_bdev,
+	.post_child_rdma = mock_rdma,
+	.finish_parent = mock_finish,
+};
+
+static int count_kind(int kind)
+{
+	int i, n = 0;
+	for (i = 0; i < g_ncalls; i++) { if (g_calls[i].kind == kind) { n++; } }
+	return n;
+}
+
+static void
+test_read_happy_path(void)
+{
+	struct spdk_nvmf_request req = {};
+	struct iosplit_ctx *ctx;
+	uint32_t i;
+
+	mock_reset();
+	/* 10 blocks * 512 = 5120 bytes, chunk 4 blocks (2048 bytes) -> 3 children. */
+	CU_ASSERT(iosplit_set_config(true, 2048, 1024) == 0);
+	CU_ASSERT(iosplit_start(&req, 5120, 100, 512, true /*read*/, &g_mock_ops, &req) == 0);
+
+	ctx = iosplit_req_get_ctx(&req);
+	CU_ASSERT(ctx != NULL);
+	/* Read: each child gets a buffer then a bdev read; no RDMA yet. */
+	CU_ASSERT(count_kind(OP_GETBUF) == 3);
+	CU_ASSERT(count_kind(OP_BDEV) == 3);
+	CU_ASSERT(count_kind(OP_RDMA) == 0);
+
+	/* Complete each bdev read -> triggers RDMA WRITE to host. */
+	for (i = 0; i < 3; i++) { iosplit_child_bdev_complete(ctx, i, true); }
+	CU_ASSERT(count_kind(OP_RDMA) == 3);
+	CU_ASSERT(!g_finished);
+
+	/* Complete each RDMA -> frees buffer, marks done; last one finishes parent (success). */
+	for (i = 0; i < 3; i++) { iosplit_child_rdma_complete(ctx, i, true); }
+	CU_ASSERT(count_kind(OP_PUTBUF) == 3);
+	CU_ASSERT(g_finished);
+	CU_ASSERT(g_finish_sct == SPDK_NVME_SCT_GENERIC);
+	CU_ASSERT(g_finish_sc == SPDK_NVME_SC_SUCCESS);
+	/* ctx freed: req pointer cleared. */
+	CU_ASSERT(iosplit_req_get_ctx(&req) == NULL);
+
+	iosplit_config_cleanup();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -68,6 +172,7 @@ main(int argc, char **argv)
 	suite = CU_add_suite("iosplit", NULL, NULL);
 	CU_ADD_TEST(suite, test_config_set_get);
 	CU_ADD_TEST(suite, test_split_math);
+	CU_ADD_TEST(suite, test_read_happy_path);
 
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();
