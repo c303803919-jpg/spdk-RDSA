@@ -7,6 +7,7 @@
 #include "spdk/nvmf_transport.h"
 #include "spdk/log.h"
 #include "spdk/util.h"
+#include "spdk/env.h"		/* spdk_get_ticks */
 #include "nvmf_internal.h"
 
 /* Global config, guarded by a mutex (set from the RPC thread, read at NEED_BUFFER). The hot
@@ -15,17 +16,20 @@ static struct {
 	bool		enable;
 	uint32_t	chunk_size;
 	uint32_t	split_threshold;
+	bool		latency_enable;
 } g_iosplit_cfg = {
 	.enable = false,
 	.chunk_size = IOSPLIT_DEFAULT_CHUNK_SIZE,
 	.split_threshold = IOSPLIT_DEFAULT_THRESHOLD,
+	.latency_enable = false,
 };
 static pthread_mutex_t g_iosplit_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static struct iosplit_stats g_iosplit_stats;
 
 int
-iosplit_set_config(bool enable, uint32_t chunk_size, uint32_t split_threshold)
+iosplit_set_config(bool enable, uint32_t chunk_size, uint32_t split_threshold,
+		   bool latency_enable)
 {
 	if (chunk_size == 0 || split_threshold == 0) {
 		return -EINVAL;
@@ -34,17 +38,20 @@ iosplit_set_config(bool enable, uint32_t chunk_size, uint32_t split_threshold)
 	g_iosplit_cfg.enable = enable;
 	g_iosplit_cfg.chunk_size = chunk_size;
 	g_iosplit_cfg.split_threshold = split_threshold;
+	g_iosplit_cfg.latency_enable = latency_enable;
 	pthread_mutex_unlock(&g_iosplit_cfg_lock);
 	return 0;
 }
 
 void
-iosplit_get_config(bool *enable, uint32_t *chunk_size, uint32_t *split_threshold)
+iosplit_get_config(bool *enable, uint32_t *chunk_size, uint32_t *split_threshold,
+		   bool *latency_enable)
 {
 	pthread_mutex_lock(&g_iosplit_cfg_lock);
 	if (enable) { *enable = g_iosplit_cfg.enable; }
 	if (chunk_size) { *chunk_size = g_iosplit_cfg.chunk_size; }
 	if (split_threshold) { *split_threshold = g_iosplit_cfg.split_threshold; }
+	if (latency_enable) { *latency_enable = g_iosplit_cfg.latency_enable; }
 	pthread_mutex_unlock(&g_iosplit_cfg_lock);
 }
 
@@ -55,6 +62,7 @@ iosplit_config_cleanup(void)
 	g_iosplit_cfg.enable = false;
 	g_iosplit_cfg.chunk_size = IOSPLIT_DEFAULT_CHUNK_SIZE;
 	g_iosplit_cfg.split_threshold = IOSPLIT_DEFAULT_THRESHOLD;
+	g_iosplit_cfg.latency_enable = false;
 	pthread_mutex_unlock(&g_iosplit_cfg_lock);
 	memset(&g_iosplit_stats, 0, sizeof(g_iosplit_stats));
 }
@@ -102,7 +110,7 @@ iosplit_should_split(struct spdk_nvmf_request *req)
 	uint32_t threshold;
 	uint8_t opc;
 
-	iosplit_get_config(&enable, NULL, &threshold);
+	iosplit_get_config(&enable, NULL, &threshold, NULL);
 	if (!enable) {
 		return false;
 	}
@@ -145,6 +153,7 @@ struct iosplit_child {
 	 * module passes them unchanged from get_chunk_buffer to put_chunk_buffer. */
 	void				*buffers[NVMF_REQ_MAX_BUFFERS];
 	bool				buf_held;
+	uint64_t			start_tsc;	/* TSC at get_chunk_buffer success; 0 if untimed */
 };
 
 struct iosplit_ctx {
@@ -152,6 +161,7 @@ struct iosplit_ctx {
 	const struct iosplit_transport_ops *ops;
 	void				*cookie;
 	bool				is_read;
+	bool				latency_enabled;	/* snapshot of cfg at split start */
 	uint64_t			start_lba;
 	uint32_t			n_children;
 	uint32_t			remaining;	/* children not yet CHILD_DONE */
@@ -169,11 +179,27 @@ iosplit_req_get_ctx(struct spdk_nvmf_request *req)
 	return req ? (struct iosplit_ctx *)req->iosplit_ctx : NULL;
 }
 
+/* Fold one child's latency (ticks) into a per-direction accumulator. The count==0 guard seeds
+ * min on the first sample, so a zero-initialised accumulator needs no sentinel. */
+static void
+iosplit_lat_record(struct iosplit_lat *l, uint64_t delta)
+{
+	if (l->count == 0 || delta < l->min_tsc) { l->min_tsc = delta; }
+	if (delta > l->max_tsc) { l->max_tsc = delta; }
+	l->count++;
+	l->sum_tsc += delta;
+}
+
 /* Release a child's buffer (once) and mark it done; decrement the parent counter. */
 static void
 iosplit_child_finish(struct iosplit_ctx *ctx, struct iosplit_child *c)
 {
 	if (c->buf_held) {
+		if (ctx->latency_enabled) {
+			uint64_t delta = spdk_get_ticks() - c->start_tsc;
+			iosplit_lat_record(ctx->is_read ? &g_iosplit_stats.read_lat
+					   : &g_iosplit_stats.write_lat, delta);
+		}
 		ctx->ops->put_chunk_buffer(ctx->cookie, c->iov, c->iovcnt, c->buffers);
 		c->buf_held = false;
 	}
@@ -240,6 +266,9 @@ iosplit_child_start(struct iosplit_ctx *ctx, struct iosplit_child *c)
 		return;
 	}
 	c->buf_held = true;
+	if (ctx->latency_enabled) {
+		c->start_tsc = spdk_get_ticks();
+	}
 
 	if (ctx->is_read) {
 		c->state = CHILD_BDEV;
@@ -265,8 +294,9 @@ iosplit_start(struct spdk_nvmf_request *req, uint64_t total_length, uint64_t sta
 	struct iosplit_ctx *ctx;
 	uint32_t chunk_size, blocks_per_chunk, n, i;
 	uint64_t total_blocks;
+	bool latency_enabled = false;
 
-	iosplit_get_config(NULL, &chunk_size, NULL);
+	iosplit_get_config(NULL, &chunk_size, NULL, &latency_enabled);
 	if (block_size == 0) {
 		return -EINVAL;
 	}
@@ -290,6 +320,7 @@ iosplit_start(struct spdk_nvmf_request *req, uint64_t total_length, uint64_t sta
 	ctx->ops = ops;
 	ctx->cookie = cookie;
 	ctx->is_read = is_read;
+	ctx->latency_enabled = latency_enabled;
 	ctx->start_lba = start_lba;
 	ctx->n_children = n;
 	ctx->remaining = n;

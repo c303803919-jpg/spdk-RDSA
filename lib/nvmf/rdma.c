@@ -2450,7 +2450,7 @@ nvmf_rdma_request_process(struct spdk_nvmf_rdma_transport *rtransport,
 				 * native parse_sgl path which handles large SGLs. */
 				uint32_t io_unit = rtransport->transport.opts.io_unit_size;
 				uint32_t cfg_chunk = 0;
-				iosplit_get_config(NULL, &cfg_chunk, NULL);
+				iosplit_get_config(NULL, &cfg_chunk, NULL, NULL);
 				uint32_t units_per_chunk = (io_unit != 0) ? SPDK_CEIL_DIV(cfg_chunk, io_unit) : UINT32_MAX;
 				uint32_t max_sge = spdk_min((uint32_t)SPDK_NVMF_MAX_SGL_ENTRIES, rqpair->max_send_sge);
 				bool chunk_fits_wr = (units_per_chunk <= max_sge);

@@ -10,29 +10,38 @@
 static void
 test_config_set_get(void)
 {
-	bool en = true;
+	bool en = true, lat = true;
 	uint32_t cs = 0, th = 0;
 
-	/* Defaults: disabled, 16 KiB / 32 KiB. */
-	iosplit_get_config(&en, &cs, &th);
+	/* Defaults: disabled, 16 KiB / 32 KiB, latency off. */
+	iosplit_get_config(&en, &cs, &th, &lat);
 	CU_ASSERT(en == false);
 	CU_ASSERT(cs == IOSPLIT_DEFAULT_CHUNK_SIZE);
 	CU_ASSERT(th == IOSPLIT_DEFAULT_THRESHOLD);
+	CU_ASSERT(lat == false);
 
-	/* Set and read back. */
-	CU_ASSERT(iosplit_set_config(true, 8192, 16384) == 0);
-	iosplit_get_config(&en, &cs, &th);
+	/* Set and read back, latency on. */
+	CU_ASSERT(iosplit_set_config(true, 8192, 16384, true) == 0);
+	iosplit_get_config(&en, &cs, &th, &lat);
 	CU_ASSERT(en == true);
 	CU_ASSERT(cs == 8192);
 	CU_ASSERT(th == 16384);
+	CU_ASSERT(lat == true);
+
+	/* latency_enable is independent of enable. */
+	CU_ASSERT(iosplit_set_config(false, 8192, 16384, true) == 0);
+	iosplit_get_config(&en, NULL, NULL, &lat);
+	CU_ASSERT(en == false);
+	CU_ASSERT(lat == true);
 
 	/* Zero chunk/threshold rejected. */
-	CU_ASSERT(iosplit_set_config(true, 0, 16384) == -EINVAL);
-	CU_ASSERT(iosplit_set_config(true, 8192, 0) == -EINVAL);
+	CU_ASSERT(iosplit_set_config(true, 0, 16384, false) == -EINVAL);
+	CU_ASSERT(iosplit_set_config(true, 8192, 0, false) == -EINVAL);
 
 	iosplit_config_cleanup();
-	iosplit_get_config(&en, NULL, NULL);
+	iosplit_get_config(&en, NULL, NULL, &lat);
 	CU_ASSERT(en == false);
+	CU_ASSERT(lat == false);
 }
 
 static void
@@ -67,6 +76,8 @@ struct mock_call {
 static struct mock_call g_calls[64];
 static int g_ncalls;
 static int g_fail_op_idx = -1;	/* idx whose submit/post returns failure; -1 = none */
+static int g_getbuf_fail_on_call = -1;	/* getbuf call ordinal that returns -ENOMEM; -1 = none */
+static int g_getbuf_calls;	/* getbuf invocation counter (no idx is passed to getbuf) */
 static uint16_t g_finish_sct, g_finish_sc;
 static bool g_finished;
 static bool g_drained;
@@ -75,6 +86,8 @@ static void mock_reset(void)
 {
 	g_ncalls = 0;
 	g_fail_op_idx = -1;
+	g_getbuf_fail_on_call = -1;
+	g_getbuf_calls = 0;
 	g_finished = false;
 	g_drained = false;
 	g_finish_sct = g_finish_sc = 0xffff;
@@ -84,6 +97,9 @@ static int mock_getbuf(void *cookie, uint32_t length, struct iovec *iov, int *io
 		       void **buffers)
 {
 	g_calls[g_ncalls++] = (struct mock_call){.kind = OP_GETBUF, .len = length};
+	if (g_getbuf_calls++ == g_getbuf_fail_on_call) {
+		return -ENOMEM;
+	}
 	iov[0].iov_base = (void *)0x1000;
 	iov[0].iov_len = length;
 	*iovcnt = 1;
@@ -141,7 +157,7 @@ test_read_happy_path(void)
 
 	mock_reset();
 	/* 10 blocks * 512 = 5120 bytes, chunk 4 blocks (2048 bytes) -> 3 children. */
-	CU_ASSERT(iosplit_set_config(true, 2048, 1024) == 0);
+	CU_ASSERT(iosplit_set_config(true, 2048, 1024, false) == 0);
 	CU_ASSERT(iosplit_start(&req, 5120, 100, 512, true /*read*/, &g_mock_ops, &req) == 0);
 
 	ctx = iosplit_req_get_ctx(&req);
@@ -177,7 +193,7 @@ test_write_happy_path(void)
 
 	mock_reset();
 	/* 4 blocks * 512 = 2048 bytes, chunk 2 blocks (1024) -> 2 children. */
-	CU_ASSERT(iosplit_set_config(true, 1024, 512) == 0);
+	CU_ASSERT(iosplit_set_config(true, 1024, 512, false) == 0);
 	CU_ASSERT(iosplit_start(&req, 2048, 50, 512, false /*write*/, &g_mock_ops, &req) == 0);
 
 	ctx = iosplit_req_get_ctx(&req);
@@ -212,7 +228,7 @@ test_read_bdev_error_aggregates(void)
 	struct iosplit_ctx *ctx;
 
 	mock_reset();
-	CU_ASSERT(iosplit_set_config(true, 2048, 1024) == 0);
+	CU_ASSERT(iosplit_set_config(true, 2048, 1024, false) == 0);
 	CU_ASSERT(iosplit_start(&req, 5120, 100, 512, true, &g_mock_ops, &req) == 0); /* 3 children */
 	ctx = iosplit_req_get_ctx(&req);
 	CU_ASSERT(ctx != NULL);
@@ -245,7 +261,7 @@ test_drain_no_finish(void)
 	struct iosplit_ctx *ctx;
 
 	mock_reset();
-	CU_ASSERT(iosplit_set_config(true, 2048, 1024) == 0);
+	CU_ASSERT(iosplit_set_config(true, 2048, 1024, false) == 0);
 	CU_ASSERT(iosplit_start(&req, 5120, 100, 512, true, &g_mock_ops, &req) == 0); /* 3 children */
 	ctx = iosplit_req_get_ctx(&req);
 	CU_ASSERT(ctx != NULL);
@@ -285,7 +301,7 @@ test_stats_completion_counters(void)
 
 	mock_reset();
 	iosplit_config_cleanup();			/* zero the global stats */
-	CU_ASSERT(iosplit_set_config(true, 2048, 1024) == 0);
+	CU_ASSERT(iosplit_set_config(true, 2048, 1024, false) == 0);
 	CU_ASSERT(iosplit_start(&req, 5120, 100, 512, true /*read*/, &g_mock_ops, &req) == 0); /* 3 children */
 
 	/* Issued at start; nothing completed yet. */
@@ -311,6 +327,138 @@ test_stats_completion_counters(void)
 	iosplit_config_cleanup();
 }
 
+/* spdk_get_ticks_hz() is 1000000 in test_env (1 tick == 1 us), so a tick delta equals the
+ * reported microsecond latency. We script spdk_get_ticks via MOCK_SET: one value while the
+ * children's buffers are allocated (start_tsc), then a distinct value before each child's final
+ * completion so per-child deltas differ and exercise min/max. */
+static void
+test_latency_read(void)
+{
+	struct spdk_nvmf_request req = {};
+	struct iosplit_ctx *ctx;
+	struct iosplit_stats st;
+	uint32_t i;
+
+	mock_reset();
+	iosplit_config_cleanup();
+	CU_ASSERT(iosplit_set_config(true, 2048, 1024, true /*latency*/) == 0);
+
+	MOCK_SET(spdk_get_ticks, 1000);	/* start_tsc for all children */
+	CU_ASSERT(iosplit_start(&req, 5120, 100, 512, true /*read*/, &g_mock_ops, &req) == 0); /* 3 children */
+	ctx = iosplit_req_get_ctx(&req);
+	CU_ASSERT(ctx != NULL);
+
+	for (i = 0; i < 3; i++) { iosplit_child_bdev_complete(ctx, i, true); }	/* posts RDMA, no finish */
+
+	/* Read children finish on rdma complete; deltas 500, 700, 600. */
+	MOCK_SET(spdk_get_ticks, 1500); iosplit_child_rdma_complete(ctx, 0, true);
+	MOCK_SET(spdk_get_ticks, 1700); iosplit_child_rdma_complete(ctx, 1, true);
+	MOCK_SET(spdk_get_ticks, 1600); iosplit_child_rdma_complete(ctx, 2, true);
+
+	iosplit_get_stats(&st);
+	CU_ASSERT(st.read_lat.count == 3);
+	CU_ASSERT(st.read_lat.sum_tsc == 1800);
+	CU_ASSERT(st.read_lat.min_tsc == 500);
+	CU_ASSERT(st.read_lat.max_tsc == 700);
+	CU_ASSERT(st.write_lat.count == 0);
+
+	MOCK_CLEAR(spdk_get_ticks);
+	iosplit_config_cleanup();
+}
+
+static void
+test_latency_write(void)
+{
+	struct spdk_nvmf_request req = {};
+	struct iosplit_ctx *ctx;
+	struct iosplit_stats st;
+	uint32_t i;
+
+	mock_reset();
+	iosplit_config_cleanup();
+	CU_ASSERT(iosplit_set_config(true, 1024, 512, true /*latency*/) == 0);
+
+	MOCK_SET(spdk_get_ticks, 2000);	/* start_tsc for all children */
+	CU_ASSERT(iosplit_start(&req, 2048, 50, 512, false /*write*/, &g_mock_ops, &req) == 0); /* 2 children */
+	ctx = iosplit_req_get_ctx(&req);
+	CU_ASSERT(ctx != NULL);
+
+	for (i = 0; i < 2; i++) { iosplit_child_rdma_complete(ctx, i, true); }	/* posts bdev write, no finish */
+
+	/* Write children finish on bdev complete; deltas 300, 800. */
+	MOCK_SET(spdk_get_ticks, 2300); iosplit_child_bdev_complete(ctx, 0, true);
+	MOCK_SET(spdk_get_ticks, 2800); iosplit_child_bdev_complete(ctx, 1, true);
+
+	iosplit_get_stats(&st);
+	CU_ASSERT(st.write_lat.count == 2);
+	CU_ASSERT(st.write_lat.sum_tsc == 1100);
+	CU_ASSERT(st.write_lat.min_tsc == 300);
+	CU_ASSERT(st.write_lat.max_tsc == 800);
+	CU_ASSERT(st.read_lat.count == 0);
+
+	MOCK_CLEAR(spdk_get_ticks);
+	iosplit_config_cleanup();
+}
+
+static void
+test_latency_disabled(void)
+{
+	struct spdk_nvmf_request req = {};
+	struct iosplit_ctx *ctx;
+	struct iosplit_stats st;
+	uint32_t i;
+
+	mock_reset();
+	iosplit_config_cleanup();
+	CU_ASSERT(iosplit_set_config(true, 2048, 1024, false /*latency OFF*/) == 0);
+
+	MOCK_SET(spdk_get_ticks, 1000);
+	CU_ASSERT(iosplit_start(&req, 5120, 100, 512, true /*read*/, &g_mock_ops, &req) == 0); /* 3 children */
+	ctx = iosplit_req_get_ctx(&req);
+	for (i = 0; i < 3; i++) { iosplit_child_bdev_complete(ctx, i, true); }
+	MOCK_SET(spdk_get_ticks, 5000);
+	for (i = 0; i < 3; i++) { iosplit_child_rdma_complete(ctx, i, true); }
+
+	iosplit_get_stats(&st);
+	CU_ASSERT(st.read_lat.count == 0);
+	CU_ASSERT(st.write_lat.count == 0);
+
+	MOCK_CLEAR(spdk_get_ticks);
+	iosplit_config_cleanup();
+}
+
+static void
+test_latency_excludes_alloc_failure(void)
+{
+	struct spdk_nvmf_request req = {};
+	struct iosplit_ctx *ctx;
+	struct iosplit_stats st;
+
+	mock_reset();
+	iosplit_config_cleanup();
+	CU_ASSERT(iosplit_set_config(true, 2048, 1024, true /*latency*/) == 0);
+
+	g_getbuf_fail_on_call = 1;	/* child 1's buffer allocation fails -> never timed */
+	MOCK_SET(spdk_get_ticks, 1000);
+	CU_ASSERT(iosplit_start(&req, 5120, 100, 512, true /*read*/, &g_mock_ops, &req) == 0); /* 3 children */
+	ctx = iosplit_req_get_ctx(&req);
+	CU_ASSERT(ctx != NULL);
+
+	/* Children 0 and 2 got buffers and a bdev read; child 1 failed alloc and is already DONE. */
+	iosplit_child_bdev_complete(ctx, 0, true);
+	iosplit_child_bdev_complete(ctx, 2, true);
+	MOCK_SET(spdk_get_ticks, 1400);
+	iosplit_child_rdma_complete(ctx, 0, true);
+	iosplit_child_rdma_complete(ctx, 2, true);
+
+	iosplit_get_stats(&st);
+	CU_ASSERT(st.read_lat.count == 2);	/* only buffer-holding children timed */
+	CU_ASSERT(st.read_lat.min_tsc == 400 && st.read_lat.max_tsc == 400);
+
+	MOCK_CLEAR(spdk_get_ticks);
+	iosplit_config_cleanup();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -328,6 +476,10 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_read_bdev_error_aggregates);
 	CU_ADD_TEST(suite, test_drain_no_finish);
 	CU_ADD_TEST(suite, test_stats_completion_counters);
+	CU_ADD_TEST(suite, test_latency_read);
+	CU_ADD_TEST(suite, test_latency_write);
+	CU_ADD_TEST(suite, test_latency_disabled);
+	CU_ADD_TEST(suite, test_latency_excludes_alloc_failure);
 
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();

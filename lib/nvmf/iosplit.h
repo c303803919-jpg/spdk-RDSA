@@ -49,15 +49,29 @@ struct iosplit_transport_ops {
 /* Global config. chunk_size/split_threshold are stored verbatim here; chunk_size is converted
  * to a >= 1 block count at split start (iosplit_start). set_config rejects a zero chunk_size or
  * split_threshold (-EINVAL). */
-int  iosplit_set_config(bool enable, uint32_t chunk_size, uint32_t split_threshold);
-void iosplit_get_config(bool *enable, uint32_t *chunk_size, uint32_t *split_threshold);
+int  iosplit_set_config(bool enable, uint32_t chunk_size, uint32_t split_threshold,
+			bool latency_enable);
+void iosplit_get_config(bool *enable, uint32_t *chunk_size, uint32_t *split_threshold,
+			bool *latency_enable);
 void iosplit_config_cleanup(void);
+
+/* Per-direction child-latency accumulator (raw TSC ticks). min_tsc is seeded on the first
+ * sample via the count==0 guard in iosplit_lat_record, so a zero-initialised instance is valid
+ * (no UINT64_MAX sentinel needed). The RPC layer converts ticks to microseconds. */
+struct iosplit_lat {
+	uint64_t count;		/* timed children in this direction */
+	uint64_t sum_tsc;	/* sum of per-child deltas (ticks) */
+	uint64_t min_tsc;	/* min per-child delta (ticks); valid once count > 0 */
+	uint64_t max_tsc;	/* max per-child delta (ticks); valid once count > 0 */
+};
 
 struct iosplit_stats {
 	uint64_t commands_split;	/* parents that began splitting (iosplit_start) */
 	uint64_t sub_ios_issued;	/* child chunks created across all splits */
 	uint64_t sub_ios_completed;	/* child chunks that reached DONE (buffer reclaimed) */
 	uint64_t commands_completed;	/* parents fully aggregated (all children done; CQE emitted or drained) */
+	struct iosplit_lat read_lat;	/* read children: buffer-alloc -> buffer-free latency */
+	struct iosplit_lat write_lat;	/* write children: buffer-alloc -> buffer-free latency */
 };
 void iosplit_get_stats(struct iosplit_stats *out);
 

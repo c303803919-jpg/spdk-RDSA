@@ -74,7 +74,7 @@ DEFINE_STUB_V(nvmf_qdlimit_pg_init, (struct spdk_nvmf_transport_poll_group *grou
 DEFINE_STUB_V(nvmf_qdlimit_pg_fini, (struct spdk_nvmf_transport_poll_group *group));
 
 DEFINE_STUB_V(iosplit_get_config,
-	      (bool *enable, uint32_t *chunk_size, uint32_t *split_threshold));
+	      (bool *enable, uint32_t *chunk_size, uint32_t *split_threshold, bool *latency_enable));
 DEFINE_STUB(iosplit_should_split, bool, (struct spdk_nvmf_request *req), false);
 DEFINE_STUB(iosplit_start, int,
 	    (struct spdk_nvmf_request *req, uint64_t total_length, uint64_t start_lba,

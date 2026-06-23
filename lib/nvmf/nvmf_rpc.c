@@ -2641,7 +2641,7 @@ rpc_nvmf_iosplit_set_config(struct spdk_jsonrpc_request *request,
 
 	/* Pre-load the current sizes so omitting chunk_size/split_threshold preserves them (and
 	 * seeds the IOSPLIT_DEFAULT_* values on a fresh target). Only 'enable' is required. */
-	iosplit_get_config(NULL, &req.chunk_size, &req.split_threshold);
+	iosplit_get_config(NULL, &req.chunk_size, &req.split_threshold, NULL);
 
 	if (spdk_json_decode_object(params, rpc_iosplit_set_config_decoders,
 				    SPDK_COUNTOF(rpc_iosplit_set_config_decoders), &req)) {
@@ -2650,7 +2650,7 @@ rpc_nvmf_iosplit_set_config(struct spdk_jsonrpc_request *request,
 						 "Invalid parameters");
 		return;
 	}
-	rc = iosplit_set_config(req.enable, req.chunk_size, req.split_threshold);
+	rc = iosplit_set_config(req.enable, req.chunk_size, req.split_threshold, false);
 	if (rc != 0) {
 		SPDK_ERRLOG("iosplit_set_config failed: %s\n", spdk_strerror(-rc));
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
@@ -2674,7 +2674,7 @@ rpc_nvmf_iosplit_get_config(struct spdk_jsonrpc_request *request,
 						 "nvmf_iosplit_get_config has no parameters.");
 		return;
 	}
-	iosplit_get_config(&enable, &chunk_size, &split_threshold);
+	iosplit_get_config(&enable, &chunk_size, &split_threshold, NULL);
 
 	w = spdk_jsonrpc_begin_result(request);
 	spdk_json_write_object_begin(w);
