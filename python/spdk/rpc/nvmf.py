@@ -623,7 +623,8 @@ def nvmf_qdlimit_get_stats(client, bdev_name):
     return client.call('nvmf_qdlimit_get_stats', params)
 
 
-def nvmf_iosplit_set_config(client, enable, chunk_size=None, split_threshold=None):
+def nvmf_iosplit_set_config(client, enable, chunk_size=None, split_threshold=None,
+                            latency_enable=None):
     """Configure NVMe-oF/RDMA large-IO splitting (iosplit).
 
     Args:
@@ -631,12 +632,16 @@ def nvmf_iosplit_set_config(client, enable, chunk_size=None, split_threshold=Non
         chunk_size: per-child chunk size in bytes (omit to keep current; must be > 0)
         split_threshold: only split commands larger than this many bytes (omit to keep
             current; must be > 0)
+        latency_enable: turn per-child latency statistics on/off (independent of enable;
+            omit to keep current; default off)
     """
     params = {'enable': enable}
     if chunk_size is not None:
         params['chunk_size'] = chunk_size
     if split_threshold is not None:
         params['split_threshold'] = split_threshold
+    if latency_enable is not None:
+        params['latency_enable'] = latency_enable
     return client.call('nvmf_iosplit_set_config', params)
 
 
@@ -646,5 +651,5 @@ def nvmf_iosplit_get_config(client):
 
 
 def nvmf_iosplit_get_stats(client):
-    """Get iosplit stats (commands_split, sub_ios_issued)."""
+    """Get iosplit stats (counters + per-direction child latency in microseconds)."""
     return client.call('nvmf_iosplit_get_stats')

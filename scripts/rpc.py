@@ -2617,7 +2617,8 @@ Format: 'user:u1 secret:s1 muser:mu1 msecret:ms1,user:u2 secret:s2 muser:mu2 mse
     def nvmf_iosplit_set_config(args):
         print_dict(rpc.nvmf.nvmf_iosplit_set_config(args.client, enable=args.enable,
                                                     chunk_size=args.chunk_size,
-                                                    split_threshold=args.split_threshold))
+                                                    split_threshold=args.split_threshold,
+                                                    latency_enable=args.latency_enable))
 
     p = subparsers.add_parser('nvmf_iosplit_set_config',
                               help='Configure NVMe-oF/RDMA large-IO splitting (iosplit)')
@@ -2628,20 +2629,25 @@ Format: 'user:u1 secret:s1 muser:mu1 msecret:ms1,user:u2 secret:s2 muser:mu2 mse
                    help='Per-child chunk size in bytes (omit to keep current; must be > 0)')
     p.add_argument('--split-threshold', dest='split_threshold', type=int,
                    help='Only split commands larger than this many bytes (omit to keep current; > 0)')
+    lg = p.add_mutually_exclusive_group(required=False)
+    lg.add_argument('--latency-enable', dest='latency_enable', action='store_true', default=None,
+                    help='Enable per-child latency statistics (omit to keep current)')
+    lg.add_argument('--no-latency-enable', dest='latency_enable', action='store_false', default=None,
+                    help='Disable per-child latency statistics (omit to keep current)')
     p.set_defaults(func=nvmf_iosplit_set_config)
 
     def nvmf_iosplit_get_config(args):
         print_dict(rpc.nvmf.nvmf_iosplit_get_config(args.client))
 
     p = subparsers.add_parser('nvmf_iosplit_get_config',
-                              help='Get current iosplit config (enable, chunk_size, split_threshold)')
+                              help='Get current iosplit config (enable, chunk_size, split_threshold, latency_enable)')
     p.set_defaults(func=nvmf_iosplit_get_config)
 
     def nvmf_iosplit_get_stats(args):
         print_dict(rpc.nvmf.nvmf_iosplit_get_stats(args.client))
 
     p = subparsers.add_parser('nvmf_iosplit_get_stats',
-                              help='Get iosplit stats (commands_split, sub_ios_issued, sub_ios_completed, commands_completed)')
+                              help='Get iosplit stats (counters + per-direction child latency in us)')
     p.set_defaults(func=nvmf_iosplit_get_stats)
 
     # pmem
