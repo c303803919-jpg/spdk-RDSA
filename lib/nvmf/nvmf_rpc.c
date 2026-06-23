@@ -2624,12 +2624,14 @@ struct rpc_iosplit_set_config {
 	bool		enable;
 	uint32_t	chunk_size;
 	uint32_t	split_threshold;
+	bool		latency_enable;
 };
 
 static const struct spdk_json_object_decoder rpc_iosplit_set_config_decoders[] = {
 	{"enable", offsetof(struct rpc_iosplit_set_config, enable), spdk_json_decode_bool},
 	{"chunk_size", offsetof(struct rpc_iosplit_set_config, chunk_size), spdk_json_decode_uint32, true},
 	{"split_threshold", offsetof(struct rpc_iosplit_set_config, split_threshold), spdk_json_decode_uint32, true},
+	{"latency_enable", offsetof(struct rpc_iosplit_set_config, latency_enable), spdk_json_decode_bool, true},
 };
 
 static void
@@ -2641,7 +2643,7 @@ rpc_nvmf_iosplit_set_config(struct spdk_jsonrpc_request *request,
 
 	/* Pre-load the current sizes so omitting chunk_size/split_threshold preserves them (and
 	 * seeds the IOSPLIT_DEFAULT_* values on a fresh target). Only 'enable' is required. */
-	iosplit_get_config(NULL, &req.chunk_size, &req.split_threshold, NULL);
+	iosplit_get_config(NULL, &req.chunk_size, &req.split_threshold, &req.latency_enable);
 
 	if (spdk_json_decode_object(params, rpc_iosplit_set_config_decoders,
 				    SPDK_COUNTOF(rpc_iosplit_set_config_decoders), &req)) {
@@ -2650,7 +2652,7 @@ rpc_nvmf_iosplit_set_config(struct spdk_jsonrpc_request *request,
 						 "Invalid parameters");
 		return;
 	}
-	rc = iosplit_set_config(req.enable, req.chunk_size, req.split_threshold, false);
+	rc = iosplit_set_config(req.enable, req.chunk_size, req.split_threshold, req.latency_enable);
 	if (rc != 0) {
 		SPDK_ERRLOG("iosplit_set_config failed: %s\n", spdk_strerror(-rc));
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
@@ -2668,19 +2670,21 @@ rpc_nvmf_iosplit_get_config(struct spdk_jsonrpc_request *request,
 	struct spdk_json_write_ctx *w;
 	bool enable = false;
 	uint32_t chunk_size = 0, split_threshold = 0;
+	bool latency_enable = false;
 
 	if (params != NULL) {
 		spdk_jsonrpc_send_error_response(request, SPDK_JSONRPC_ERROR_INVALID_PARAMS,
 						 "nvmf_iosplit_get_config has no parameters.");
 		return;
 	}
-	iosplit_get_config(&enable, &chunk_size, &split_threshold, NULL);
+	iosplit_get_config(&enable, &chunk_size, &split_threshold, &latency_enable);
 
 	w = spdk_jsonrpc_begin_result(request);
 	spdk_json_write_object_begin(w);
 	spdk_json_write_named_bool(w, "enable", enable);
 	spdk_json_write_named_uint32(w, "chunk_size", chunk_size);
 	spdk_json_write_named_uint32(w, "split_threshold", split_threshold);
+	spdk_json_write_named_bool(w, "latency_enable", latency_enable);
 	spdk_json_write_object_end(w);
 	spdk_jsonrpc_end_result(request, w);
 }
@@ -2700,12 +2704,30 @@ rpc_nvmf_iosplit_get_stats(struct spdk_jsonrpc_request *request,
 	}
 	iosplit_get_stats(&stats);
 
+	uint64_t hz = spdk_get_ticks_hz();
+	if (hz == 0) { hz = 1; }	/* guard divide-by-zero before env init */
+
+	uint64_t r_avg = stats.read_lat.count ? (stats.read_lat.sum_tsc / stats.read_lat.count) * 1000000 / hz : 0;
+	uint64_t r_min = stats.read_lat.count ? stats.read_lat.min_tsc * 1000000 / hz : 0;
+	uint64_t r_max = stats.read_lat.count ? stats.read_lat.max_tsc * 1000000 / hz : 0;
+	uint64_t w_avg = stats.write_lat.count ? (stats.write_lat.sum_tsc / stats.write_lat.count) * 1000000 / hz : 0;
+	uint64_t w_min = stats.write_lat.count ? stats.write_lat.min_tsc * 1000000 / hz : 0;
+	uint64_t w_max = stats.write_lat.count ? stats.write_lat.max_tsc * 1000000 / hz : 0;
+
 	w = spdk_jsonrpc_begin_result(request);
 	spdk_json_write_object_begin(w);
 	spdk_json_write_named_uint64(w, "commands_split", stats.commands_split);
 	spdk_json_write_named_uint64(w, "sub_ios_issued", stats.sub_ios_issued);
 	spdk_json_write_named_uint64(w, "sub_ios_completed", stats.sub_ios_completed);
 	spdk_json_write_named_uint64(w, "commands_completed", stats.commands_completed);
+	spdk_json_write_named_uint64(w, "read_latency_count", stats.read_lat.count);
+	spdk_json_write_named_uint64(w, "read_latency_us_avg", r_avg);
+	spdk_json_write_named_uint64(w, "read_latency_us_min", r_min);
+	spdk_json_write_named_uint64(w, "read_latency_us_max", r_max);
+	spdk_json_write_named_uint64(w, "write_latency_count", stats.write_lat.count);
+	spdk_json_write_named_uint64(w, "write_latency_us_avg", w_avg);
+	spdk_json_write_named_uint64(w, "write_latency_us_min", w_min);
+	spdk_json_write_named_uint64(w, "write_latency_us_max", w_max);
 	spdk_json_write_object_end(w);
 	spdk_jsonrpc_end_result(request, w);
 }
