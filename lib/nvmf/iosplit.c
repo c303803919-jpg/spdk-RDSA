@@ -180,6 +180,7 @@ iosplit_child_finish(struct iosplit_ctx *ctx, struct iosplit_child *c)
 	c->state = CHILD_DONE;
 	assert(ctx->remaining > 0);
 	ctx->remaining--;
+	g_iosplit_stats.sub_ios_completed++;
 }
 
 /* Record the first child error as the parent's NVMe status. */
@@ -218,6 +219,7 @@ iosplit_try_complete(struct iosplit_ctx *ctx)
 
 	req->iosplit_ctx = NULL;
 	free(ctx);
+	g_iosplit_stats.commands_completed++;
 	if (draining) {
 		ops->drained(cookie);
 	} else {

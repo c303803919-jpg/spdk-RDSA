@@ -2641,7 +2641,7 @@ Format: 'user:u1 secret:s1 muser:mu1 msecret:ms1,user:u2 secret:s2 muser:mu2 mse
         print_dict(rpc.nvmf.nvmf_iosplit_get_stats(args.client))
 
     p = subparsers.add_parser('nvmf_iosplit_get_stats',
-                              help='Get iosplit stats (commands_split, sub_ios_issued)')
+                              help='Get iosplit stats (commands_split, sub_ios_issued, sub_ios_completed, commands_completed)')
     p.set_defaults(func=nvmf_iosplit_get_stats)
 
     # pmem

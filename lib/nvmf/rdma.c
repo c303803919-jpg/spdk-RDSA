@@ -2251,6 +2251,14 @@ rdma_iosplit_finish_parent(void *cookie, uint16_t sct, uint16_t sc)
 	struct spdk_nvmf_rdma_transport *rtransport = rdma_iosplit_rtransport(rdma_req);
 	struct spdk_nvme_cpl *rsp = &rdma_req->req.rsp->nvme_cpl;
 
+	/* finish_parent bypasses the generic _nvmf_request_complete() (which would re-post the
+	 * embedded data WR for a CONTROLLER_TO_HOST read). That generic path is also where the
+	 * response header fields are normally populated, so set them here or the host receives a
+	 * completion with cid=0 ("bad command_id 0x0" / genctr mismatch) and resets the controller.
+	 * sqhd is set by request_transfer_out(); cid/sqid/phase must be set explicitly. */
+	rsp->cid = rdma_req->req.cmd->nvme_cmd.cid;
+	rsp->sqid = 0;
+	rsp->status.p = 0;
 	rsp->status.sct = sct;
 	rsp->status.sc = sc;
 

@@ -2704,6 +2704,8 @@ rpc_nvmf_iosplit_get_stats(struct spdk_jsonrpc_request *request,
 	spdk_json_write_object_begin(w);
 	spdk_json_write_named_uint64(w, "commands_split", stats.commands_split);
 	spdk_json_write_named_uint64(w, "sub_ios_issued", stats.sub_ios_issued);
+	spdk_json_write_named_uint64(w, "sub_ios_completed", stats.sub_ios_completed);
+	spdk_json_write_named_uint64(w, "commands_completed", stats.commands_completed);
 	spdk_json_write_object_end(w);
 	spdk_jsonrpc_end_result(request, w);
 }

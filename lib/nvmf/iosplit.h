@@ -54,8 +54,10 @@ void iosplit_get_config(bool *enable, uint32_t *chunk_size, uint32_t *split_thre
 void iosplit_config_cleanup(void);
 
 struct iosplit_stats {
-	uint64_t commands_split;
-	uint64_t sub_ios_issued;
+	uint64_t commands_split;	/* parents that began splitting (iosplit_start) */
+	uint64_t sub_ios_issued;	/* child chunks created across all splits */
+	uint64_t sub_ios_completed;	/* child chunks that reached DONE (buffer reclaimed) */
+	uint64_t commands_completed;	/* parents fully aggregated (all children done; CQE emitted or drained) */
 };
 void iosplit_get_stats(struct iosplit_stats *out);
 

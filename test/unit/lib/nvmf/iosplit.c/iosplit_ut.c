@@ -272,6 +272,45 @@ test_drain_no_finish(void)
 	iosplit_config_cleanup();
 }
 
+/* Completion accounting: commands_completed and sub_ios_completed advance only as children and
+ * parents actually finish. A lost child completion (the rxe CQ-overrun failure mode) would leave
+ * commands_split > commands_completed, which is exactly what these counters expose in the field. */
+static void
+test_stats_completion_counters(void)
+{
+	struct spdk_nvmf_request req = {};
+	struct iosplit_ctx *ctx;
+	struct iosplit_stats st;
+	uint32_t i;
+
+	mock_reset();
+	iosplit_config_cleanup();			/* zero the global stats */
+	CU_ASSERT(iosplit_set_config(true, 2048, 1024) == 0);
+	CU_ASSERT(iosplit_start(&req, 5120, 100, 512, true /*read*/, &g_mock_ops, &req) == 0); /* 3 children */
+
+	/* Issued at start; nothing completed yet. */
+	iosplit_get_stats(&st);
+	CU_ASSERT(st.commands_split == 1);
+	CU_ASSERT(st.sub_ios_issued == 3);
+	CU_ASSERT(st.sub_ios_completed == 0);
+	CU_ASSERT(st.commands_completed == 0);
+
+	ctx = iosplit_req_get_ctx(&req);
+	for (i = 0; i < 3; i++) { iosplit_child_bdev_complete(ctx, i, true); }
+	/* bdev done only advances the read pipeline to RDMA; no child is DONE yet. */
+	iosplit_get_stats(&st);
+	CU_ASSERT(st.sub_ios_completed == 0);
+	CU_ASSERT(st.commands_completed == 0);
+
+	for (i = 0; i < 3; i++) { iosplit_child_rdma_complete(ctx, i, true); }
+	/* All children DONE and the parent aggregated its single CQE. */
+	iosplit_get_stats(&st);
+	CU_ASSERT(st.sub_ios_completed == 3);
+	CU_ASSERT(st.commands_completed == 1);
+
+	iosplit_config_cleanup();
+}
+
 int
 main(int argc, char **argv)
 {
@@ -288,6 +327,7 @@ main(int argc, char **argv)
 	CU_ADD_TEST(suite, test_write_happy_path);
 	CU_ADD_TEST(suite, test_read_bdev_error_aggregates);
 	CU_ADD_TEST(suite, test_drain_no_finish);
+	CU_ADD_TEST(suite, test_stats_completion_counters);
 
 	CU_basic_set_mode(CU_BRM_VERBOSE);
 	CU_basic_run_tests();
