@@ -453,6 +453,7 @@ test_latency_excludes_alloc_failure(void)
 
 	iosplit_get_stats(&st);
 	CU_ASSERT(st.read_lat.count == 2);	/* only buffer-holding children timed */
+	CU_ASSERT(st.read_lat.sum_tsc == 800);
 	CU_ASSERT(st.read_lat.min_tsc == 400 && st.read_lat.max_tsc == 400);
 
 	MOCK_CLEAR(spdk_get_ticks);

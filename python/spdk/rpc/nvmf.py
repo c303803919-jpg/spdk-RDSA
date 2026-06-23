@@ -646,7 +646,7 @@ def nvmf_iosplit_set_config(client, enable, chunk_size=None, split_threshold=Non
 
 
 def nvmf_iosplit_get_config(client):
-    """Get the current iosplit configuration (enable, chunk_size, split_threshold)."""
+    """Get the current iosplit configuration (enable, chunk_size, split_threshold, latency_enable)."""
     return client.call('nvmf_iosplit_get_config')
 
 
